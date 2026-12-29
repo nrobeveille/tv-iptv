@@ -130,16 +130,66 @@ chargés à son ouverture. Pour
 éviter de la taper à la télécommande, utilise l'appli **SmartThings** sur ton téléphone
 (télécommande → clavier) : tu peux y coller l'adresse.
 
-## Mises à jour
+## Mises à jour (automatiques à partir de la version avec lanceur)
 
 Chaque push sur `main` qui touche `tizen/` est compilé par GitHub Actions et publié comme
-release `tizen-vX.Y.N` (avec le `.wgt` et les scripts). Dans **Paramètres → Mise à jour**,
-l'appli compare sa version à la dernière release Tizen et t'avertit (pastille sur
-« Paramètres »).
+release `tizen-v1.0.N`, avec le `.wgt`, les scripts et **`tv-iptv-bundle.json`** (tout le code
+de l'appli dans un fichier).
 
-Une TV Samsung ne permet pas à une appli de s'installer elle-même : pour mettre à jour,
-**relance simplement le script d'installation** (la TV doit rester en mode développeur avec
-l'IP de ton PC). Les playlists, favoris et réglages sont conservés.
+**Au démarrage**, l'appli regarde sur GitHub s'il y a une version plus récente et propose :
+*Installer* · *Plus tard* · *Ignorer cette version*. En choisissant *Installer*, elle télécharge
+le nouveau code (≈ 150 Ko), l'enregistre sur la TV et redémarre : pas besoin de PC. Les
+playlists, favoris et réglages sont conservés. Aussi depuis **Paramètres → Mise à jour**.
+
+Comment ça marche : le paquet installé contient un **lanceur** (`js/loader.js`) qui lance soit
+le code livré dans le paquet, soit la dernière version téléchargée si elle est plus récente.
+Le code reste en local sur la TV (IndexedDB) : même vitesse, et ça démarre hors ligne.
+
+Garde-fous :
+- une version téléchargée qui plante au démarrage est écartée automatiquement : le lancement
+  suivant repart sur la version du paquet ;
+- **Paramètres → Revenir à la version installée** efface la version téléchargée.
+
+Ce qui demande encore le script d'installation : la toute première installation du lanceur, et
+les changements du paquet lui-même (`config.xml` : nom, icône, permissions).
+
+## Configuration à distance (lien et identifiants IPTV)
+
+Pour changer le lien M3U ou les identifiants Xtream **sans être devant la TV** : l'appli relit à
+chaque démarrage un petit fichier JSON hébergé où tu veux, et propose le changement
+(*Appliquer* · *Plus tard* · *Ignorer ce changement*). S'il n'y a encore aucune playlist, la
+configuration est appliquée directement.
+
+Contenu du fichier, au choix :
+
+```json
+{ "name": "Mon IPTV", "host": "http://serveur.com:8080", "username": "identifiant", "password": "motdepasse" }
+```
+
+```json
+{ "name": "Mon IPTV", "url": "http://serveur.com/get.php?username=…&password=…&type=m3u_plus&output=ts" }
+```
+
+(`"epg": "https://…/guide.xml"` en plus si tu veux forcer un guide TV.)
+
+**Où l'héberger :**
+- **Gist secret** (le plus simple) : <https://gist.github.com> → *Create secret gist* avec un
+  fichier `config.json` → bouton **Raw** → copie l'adresse **en retirant la partie après
+  `/raw/`** qui contient l'identifiant de version, pour toujours lire la dernière :
+  `https://gist.githubusercontent.com/<toi>/<id>/raw/config.json`. Tu le modifies ensuite depuis
+  l'appli GitHub sur ton téléphone (le changement peut mettre jusqu'à 5 min à arriver).
+  « Secret » = non répertorié : quiconque a l'adresse peut le lire, ne la partage pas.
+- **Ton propre serveur** : n'importe quelle adresse qui renvoie ce JSON (idéalement en HTTPS,
+  avec un nom de fichier long et aléatoire).
+
+**Brancher l'appli sur le fichier** (une fois, lors d'une installation) :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install-tizen.ps1 -TvIp 192.168.1.50 -CertProfile monProfil -ConfigUrl "https://gist.githubusercontent.com/…/raw/config.json"
+```
+
+L'adresse est mémorisée dans `tviptv-config-url.txt` à côté du script, et n'est jamais envoyée
+sur GitHub. Elle est aussi modifiable dans **Paramètres → Configuration à distance**.
 
 ## Si ça coince
 
@@ -172,9 +222,12 @@ n'a pas cette restriction (`<access origin="*">` dans `config.xml`).
 ```
 tizen/
 ├── config.xml          identité de l'appli, permissions, accès réseau
-├── index.html          page unique (+ plan vidéo AVPlay)
+├── index.html          page unique (+ plan vidéo AVPlay), charge le lanceur
 ├── css/app.css         interface 1920×1080
 ├── js/
+│   ├── loader.js       lanceur : version du paquet ou mise à jour téléchargée
+│   ├── files.js        liste des fichiers de l'appli (lanceur + build du paquet de mise à jour)
+│   ├── ota.js          mise à jour à distance et configuration à distance au démarrage
 │   ├── util.js         touches de la télécommande, stockage, formatage
 │   ├── m3u.js          lecture de la playlist M3U (chaînes / films / séries)
 │   ├── epg.js          guide TV XMLTV lu au fil de l'eau (gzip compris)

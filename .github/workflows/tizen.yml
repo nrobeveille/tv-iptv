@@ -33,9 +33,11 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           mkdir -p build/app
           cp -r tizen/index.html tizen/config.xml tizen/icon.png tizen/css tizen/js build/app/
-          echo "window.APP_VERSION = { build: $N, name: '$VERSION' };" > build/app/js/version.js
+          echo "window.PACKAGE_VERSION = { build: $N, name: '$VERSION' };" > build/app/js/version.js
           sed -i "s/version=\"1.0.0\"/version=\"$VERSION\"/" build/app/config.xml
           (cd build/app && zip -qr ../tv-iptv.wgt .)
+          # Paquet de mise à jour à distance, téléchargé par la TV au démarrage.
+          node tizen/scripts/build-bundle.js "$N" "$VERSION" build/tv-iptv-bundle.json
           cp tizen/scripts/install-tizen.ps1 tizen/scripts/install-tizen.sh build/
 
       - uses: actions/upload-artifact@v4
@@ -43,6 +45,7 @@ jobs:
           name: tv-iptv-tizen
           path: |
             build/tv-iptv.wgt
+            build/tv-iptv-bundle.json
             build/install-tizen.ps1
             build/install-tizen.sh
 
@@ -53,9 +56,9 @@ jobs:
         run: |
           TAG="tizen-v$VERSION"
           # --latest=false : la « dernière release » reste celle de l'APK Android (son système de mise à jour la lit).
-          gh release create "$TAG" build/tv-iptv.wgt build/install-tizen.ps1 build/install-tizen.sh \
+          gh release create "$TAG" build/tv-iptv.wgt build/tv-iptv-bundle.json build/install-tizen.ps1 build/install-tizen.sh \
             --title "IPTV Samsung (Tizen) $VERSION" \
-            --notes "Appli pour TV Samsung, compilée depuis ${GITHUB_SHA::7}. Installation : voir tizen/README.md (le script signe le .wgt avec ton certificat Samsung puis l'installe)." \
+            --notes "Appli pour TV Samsung, compilée depuis ${GITHUB_SHA::7}. Les TV qui ont déjà l'appli (version avec mise à jour à distance) la proposent au démarrage. Première installation : voir tizen/README.md." \
             --target "$GITHUB_SHA" \
             --latest=false
           # On ne garde que les 3 dernières versions Tizen.

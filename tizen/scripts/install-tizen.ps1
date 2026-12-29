@@ -10,6 +10,9 @@
 
   -Playlist : playlist par défaut intégrée à l'appli installée (elle démarre directement dessus).
   Elle est mémorisée dans tviptv-playlist.txt à côté du script, pour les mises à jour suivantes.
+  -ConfigUrl : adresse d'un fichier de configuration JSON (Gist secret, ton serveur…) que l'appli
+  relit à chaque démarrage : tu changes le lien ou les identifiants IPTV à distance.
+  Mémorisée dans tviptv-config-url.txt. Ni l'une ni l'autre n'est envoyée sur GitHub.
   Elle n'est jamais envoyée sur GitHub.
 
   Sans -Source ni -Wgt, le script télécharge la dernière version publiée sur GitHub.
@@ -23,7 +26,8 @@ param(
   [string]$Wgt = "",
   [string]$TizenStudio = "",
   [string]$Playlist = "",
-  [string]$PlaylistName = "Mon IPTV"
+  [string]$PlaylistName = "Mon IPTV",
+  [string]$ConfigUrl = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,26 +77,32 @@ if ($Source) {
   Invoke-WebRequest $asset.browser_download_url -OutFile $target -Headers @{ "User-Agent" = "tv-iptv-installer" }
 }
 
-# --- Playlist par défaut (reste sur ce PC)
-$playlistFile = Join-Path $PSScriptRoot "tviptv-playlist.txt"
-if ($Playlist) {
-  Set-Content -Path $playlistFile -Value $Playlist -Encoding UTF8
-} elseif (Test-Path $playlistFile) {
-  $Playlist = (Get-Content $playlistFile -Raw).Trim()
+# --- Playlist et configuration à distance par défaut (restent sur ce PC)
+function Remember([string]$value, [string]$file) {
+  $path = Join-Path $PSScriptRoot $file
+  if ($value) { Set-Content -Path $path -Value $value -Encoding UTF8; return $value }
+  if (Test-Path $path) { return (Get-Content $path -Raw).Trim() }
+  return ""
 }
-if ($Playlist) {
-  Step "Ajout de la playlist par défaut"
+$Playlist = Remember $Playlist "tviptv-playlist.txt"
+$ConfigUrl = Remember $ConfigUrl "tviptv-config-url.txt"
+if ($Playlist -or $ConfigUrl) {
+  Step "Ajout de la playlist / configuration par défaut"
   Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-  $json = @{ name = $PlaylistName; url = $Playlist } | ConvertTo-Json -Compress
+  $playlistJson = if ($Playlist) { @{ name = $PlaylistName; url = $Playlist } | ConvertTo-Json -Compress } else { "null" }
+  $configJson = ConvertTo-Json ([string]$ConfigUrl) -Compress
+  $content = "window.DEFAULT_PLAYLIST = $playlistJson;`nwindow.REMOTE_CONFIG_URL = $configJson;`n"
   $zip = [System.IO.Compression.ZipFile]::Open($target, [System.IO.Compression.ZipArchiveMode]::Update)
   try {
     $old = $zip.GetEntry("js/defaults.js")
     if ($old) { $old.Delete() }
     $entry = $zip.CreateEntry("js/defaults.js")
     $writer = New-Object System.IO.StreamWriter($entry.Open(), (New-Object System.Text.UTF8Encoding($false)))
-    $writer.Write("window.DEFAULT_PLAYLIST = $json;")
+    $writer.Write($content)
     $writer.Dispose()
   } finally { $zip.Dispose() }
+  if ($Playlist) { Write-Host "Playlist : $(([uri]$Playlist).Host)" }
+  if ($ConfigUrl) { Write-Host "Configuration à distance : $(([uri]$ConfigUrl).Host)" }
 }
 
 # --- Connexion à la TV

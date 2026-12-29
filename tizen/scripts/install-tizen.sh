@@ -8,6 +8,9 @@
 #   PLAYLIST="http://serveur/get.php?username=…&password=…&type=m3u_plus" ./install-tizen.sh 192.168.1.50
 #     → playlist par défaut intégrée à l'appli installée, mémorisée dans tviptv-playlist.txt
 #       (à côté du script) pour les mises à jour ; jamais envoyée sur GitHub.
+#   CONFIG_URL="https://…/config.json" ./install-tizen.sh 192.168.1.50
+#     → fichier de configuration relu à chaque démarrage (lien / identifiants modifiables à
+#       distance), mémorisé dans tviptv-config-url.txt.
 #
 # Prérequis : Tizen Studio (+ TV Extensions + Samsung Certificate Extension), un profil de
 # certificat Samsung, et la TV en mode développeur avec l'IP de ce PC (voir tizen/README.md).
@@ -40,16 +43,20 @@ else
   curl -fsSL "$URL" -o "$TARGET"
 fi
 
-PLAYLIST_FILE="$(cd "$(dirname "$0")" && pwd)/tviptv-playlist.txt"
-if [ -n "${PLAYLIST:-}" ]; then
-  printf '%s' "$PLAYLIST" > "$PLAYLIST_FILE"
-elif [ -f "$PLAYLIST_FILE" ]; then
-  PLAYLIST="$(cat "$PLAYLIST_FILE")"
-fi
-if [ -n "${PLAYLIST:-}" ]; then
-  echo "==> Ajout de la playlist par défaut"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+remember() { # valeur fichier
+  if [ -n "$1" ]; then printf '%s' "$1" > "$SCRIPT_DIR/$2"; printf '%s' "$1";
+  elif [ -f "$SCRIPT_DIR/$2" ]; then cat "$SCRIPT_DIR/$2"; fi
+}
+PLAYLIST="$(remember "${PLAYLIST:-}" tviptv-playlist.txt)"
+CONFIG_URL="$(remember "${CONFIG_URL:-}" tviptv-config-url.txt)"
+if [ -n "$PLAYLIST" ] || [ -n "$CONFIG_URL" ]; then
+  echo "==> Ajout de la playlist / configuration par défaut"
   mkdir -p "$WORK/def/js"
-  python3 -c 'import json,sys; print("window.DEFAULT_PLAYLIST = " + json.dumps({"name": "Mon IPTV", "url": sys.argv[1]}) + ";")' "$PLAYLIST" > "$WORK/def/js/defaults.js"
+  python3 -c 'import json,sys
+p = {"name": "Mon IPTV", "url": sys.argv[1]} if sys.argv[1] else None
+print("window.DEFAULT_PLAYLIST = " + json.dumps(p) + ";")
+print("window.REMOTE_CONFIG_URL = " + json.dumps(sys.argv[2]) + ";")' "$PLAYLIST" "$CONFIG_URL" > "$WORK/def/js/defaults.js"
   (cd "$WORK/def" && zip -q "$TARGET" js/defaults.js)
 fi
 

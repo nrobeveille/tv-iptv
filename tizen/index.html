@@ -4,7 +4,6 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=1920, user-scalable=no">
   <title>IPTV</title>
-  <link rel="stylesheet" href="css/app.css">
   <!-- API Samsung (lecteur AVPlay) : présente seulement sur la TV -->
   <script src="$WEBAPIS/webapis/webapis.js"></script>
 </head>
@@ -18,15 +17,11 @@
   <div id="modal"></div>
   <div id="toast"></div>
 
+  <!-- Version du paquet, playlist / config par défaut (ajoutées par le script d'installation) -->
   <script src="js/version.js"></script>
   <script src="js/defaults.js"></script>
-  <script src="js/util.js"></script>
-  <script src="js/m3u.js"></script>
-  <script src="js/xtream.js"></script>
-  <script src="js/epg.js"></script>
-  <script src="js/player.js"></script>
-  <script src="js/ui.js"></script>
-  <script src="js/player-screen.js"></script>
-  <script src="js/app.js"></script>
+  <!-- Le lanceur charge l'appli : version du paquet ou mise à jour téléchargée depuis GitHub -->
+  <script src="js/files.js"></script>
+  <script src="js/loader.js"></script>
 </body>
 </html>

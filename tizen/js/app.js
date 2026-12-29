@@ -39,7 +39,7 @@ var App = {
 /* ================================================================== Réglages */
 
 App.defaults = function () {
-  return { playlists: [], activeId: null, favorites: [], recents: [], aspect: 'fit', ua: 'VLC', resumeLast: false, lastChannel: null };
+  return { playlists: [], activeId: null, favorites: [], recents: [], aspect: 'fit', ua: 'VLC', resumeLast: false, lastChannel: null, remoteConfigUrl: '' };
 };
 
 App.save = function () { Store.set('settings', App.settings); };
@@ -312,30 +312,7 @@ App.maybeResume = function () {
   App.play(list, Math.max(0, list.indexOf(ch)));
 };
 
-/* ================================================================== Mises à jour */
-
-App.checkUpdate = function (silent) {
-  if (App.update.status === 'checking') return;
-  if (!silent) { App.update = { status: 'checking' }; App.refreshVisible(); }
-  fetch('https://api.github.com/repos/' + GITHUB_REPO + '/releases?per_page=30', { cache: 'no-store' })
-    .then(function (r) { if (!r.ok) throw new Error('GitHub (' + r.status + ')'); return r.json(); })
-    .then(function (releases) {
-      var latest = null;
-      releases.forEach(function (r) {
-        var m = /^tizen-v(\d+)\.(\d+)\.(\d+)$/.exec(r.tag_name || '');
-        if (m && !r.draft && (!latest || +m[3] > latest.build)) latest = { build: +m[3], name: r.tag_name.replace('tizen-v', ''), url: r.html_url };
-      });
-      if (!latest) App.update = { status: silent ? 'idle' : 'error', message: 'Aucune version Samsung publiée pour l\'instant' };
-      else if (latest.build > (window.APP_VERSION ? APP_VERSION.build : 0)) App.update = { status: 'available', latest: latest };
-      else App.update = { status: 'uptodate', latest: latest };
-      App.refreshVisible();
-      App.renderNav();
-    })
-    .catch(function (e) {
-      App.update = { status: silent ? 'idle' : 'error', message: 'Vérification impossible : ' + e.message };
-      App.refreshVisible();
-    });
-};
+/* ================================================================== Mises à jour : voir ota.js */
 
 /* ================================================================== Navigation entre écrans */
 
@@ -959,17 +936,50 @@ var Sections = {
         s.recents = []; s.lastChannel = null; App.save(); App.invalidate(['live']); toast('Historique effacé');
       } });
       out.push({ header: 'Mise à jour' });
-      var u = App.update, v = window.APP_VERSION ? APP_VERSION.name : 'dev';
-      var upd = { title: 'Rechercher une mise à jour', sub: 'Version installée : ' + v, action: function () { App.checkUpdate(false); } };
-      if (u.status === 'checking') upd = { title: 'Recherche d\'une mise à jour…', sub: 'Version installée : ' + v };
-      else if (u.status === 'uptodate') upd.sub = 'Tu as la dernière version (' + v + ')';
+      var u = App.update, av = window.APP_VERSION || { name: 'dev' }, v = av.name;
+      var pkg = window.PACKAGE_VERSION ? PACKAGE_VERSION.name : 'dev';
+      var origin = av.ota ? 'mise à jour à distance' + (av.installed ? ' du ' + new Date(av.installed).toLocaleDateString('fr-FR') : '') : 'version installée';
+      var upd = { title: 'Rechercher une mise à jour', sub: 'Version ' + v + ' (' + origin + ')', action: function () { App.checkUpdate(false, true, true); } };
+      if (u.status === 'checking') upd = { title: 'Recherche d\'une mise à jour…', sub: 'Version ' + v };
+      else if (u.status === 'installing') upd = { title: 'Installation de la version ' + u.latest.name + '…', sub: 'L\'appli va redémarrer', highlight: true };
+      else if (u.status === 'uptodate') upd.sub = 'Tu as la dernière version (' + v + ', ' + origin + ')';
       else if (u.status === 'error') upd.sub = u.message;
       else if (u.status === 'available') upd = {
-        title: 'Nouvelle version ' + u.latest.name + ' disponible', highlight: true,
-        sub: 'Version installée : ' + v + ' · relance le script d\'installation sur ton PC (voir README)',
-        action: function () { App.checkUpdate(false); },
+        title: 'Installer la version ' + u.latest.name, highlight: true,
+        sub: 'Version actuelle : ' + v + ' · l\'appli redémarre, tes réglages sont conservés',
+        action: function () { App.installUpdate(u.latest); },
       };
       out.push(upd);
+      if (av.ota) {
+        out.push({ title: 'Revenir à la version installée (' + pkg + ')', sub: 'Si une mise à jour pose problème', action: function () {
+          Modal.menu('Revenir à la version ' + pkg + ' ?', [
+            { label: 'Revenir à la version installée', action: App.resetToPackage },
+            { label: 'Annuler', action: function () { } },
+          ]);
+        } });
+      }
+      out.push({ header: 'Configuration à distance' });
+      var rc = App.remoteConfig, rcUrl = App.remoteConfigUrl();
+      out.push({
+        title: 'Fichier de configuration', value: rcUrl ? hostOf(rcUrl).replace('/…', '') : 'Non configuré',
+        sub: rcUrl ? 'Lien et identifiants IPTV modifiables à distance' : 'Adresse d\'un fichier JSON (Gist secret, ton serveur…) — voir README',
+        action: function () {
+          Modal.prompt('Adresse du fichier de configuration', s.remoteConfigUrl || window.REMOTE_CONFIG_URL || '', function (val) {
+            s.remoteConfigUrl = val; App.save(); rebuild();
+            if (val) App.checkRemoteConfig(true, true);
+          }, 'Laisse vide pour utiliser celle donnée à l\'installation.');
+        },
+      });
+      if (rcUrl) {
+        out.push({
+          title: rc.status === 'checking' ? 'Vérification…' : rc.status === 'available' ? 'Appliquer la nouvelle configuration' : 'Vérifier la configuration maintenant',
+          highlight: rc.status === 'available',
+          sub: rc.status === 'error' ? '⚠ ' + rc.message :
+            rc.status === 'uptodate' ? 'À jour (vérifié ' + ago(rc.checked) + ')' :
+            rc.status === 'available' ? 'Changement trouvé : « ' + rc.data.name + ' »' : 'Vérifiée à chaque démarrage',
+          action: function () { App.checkRemoteConfig(true, true); },
+        });
+      }
       out.push({ header: 'À propos' });
       out.push({ title: 'IPTV pour TV Samsung', sub: 'github.com/' + GITHUB_REPO, value: v + (Player.isNative() ? '' : ' · navigateur') });
       return out;
@@ -982,7 +992,7 @@ var Sections = {
       neighbors: { settings: { left: 'nav' } },
       entry: 'settings',
       refresh: rebuild,
-      onShow: function () { rebuild(); if (App.update.status === 'idle') App.checkUpdate(true); },
+      onShow: function () { rebuild(); },
     };
   },
 };
@@ -1257,7 +1267,11 @@ App.start = function () {
   App.loadActive();
   // Programmes en cours : rafraîchis chaque minute.
   setInterval(App.refreshVisible, 60000);
-  setTimeout(function () { App.checkUpdate(true); }, 5000);
+  // Démarrage réussi : le lanceur garde cette version.
+  setTimeout(function () { if (window.TVIPTV_LOADER) TVIPTV_LOADER.markOk(); }, 3000);
+  // Configuration à distance et mise à jour de l'appli, proposées au démarrage.
+  setTimeout(function () { if (App.startupChecks) App.startupChecks(); }, 1500);
 };
 
-window.addEventListener('load', App.start);
+// Sans le lanceur (anciens paquets, tests), l'appli démarre d'elle-même.
+if (!window.TVIPTV_LOADER) window.addEventListener('load', App.start);
