@@ -34,11 +34,11 @@ App.findLatestRelease = function () {
 };
 
 /**
- * Cherche une mise à jour. prompt = proposer de l'installer (au démarrage, ou à la demande
- * depuis les paramètres). Renvoie une promesse résolue quand la proposition est traitée.
+ * Cherche une mise à jour. force = l'installer tout de suite (au démarrage, ou depuis les
+ * paramètres) : écran de chargement, téléchargement, redémarrage.
  */
-App.checkUpdate = function (silent, prompt, manual) {
-  if (App.update.status === 'checking' || App.update.status === 'installing') return Promise.resolve();
+App.checkUpdate = function (silent, force) {
+  if (App.update.status === 'checking' || App.update.status === 'installing') return Promise.resolve(false);
   if (!silent) { App.update = { status: 'checking' }; App.refreshVisible(); }
   return App.findLatestRelease().then(function (latest) {
     var bad = window.TVIPTV_LOADER ? TVIPTV_LOADER.badBuild() : null;
@@ -51,52 +51,74 @@ App.checkUpdate = function (silent, prompt, manual) {
     }
     App.refreshVisible();
     App.renderNav();
-    if (prompt && App.update.status === 'available') {
-      var ignored = Store.get('ota.ignoredBuild', 0);
-      if (manual || latest.build !== ignored) return App.promptUpdate(latest);
+    if (force && App.update.status === 'available' && window.TVIPTV_LOADER) {
+      // Garde-fou : si la même version a déjà été tentée il y a peu sans succès, on ne boucle pas.
+      var last = Store.get('ota.lastAttempt', null);
+      if (last && last.build === latest.build && Date.now() - last.time < 10 * 60000) {
+        toast('La mise à jour ' + latest.name + ' n\'a pas pu s\'installer, nouvel essai au prochain démarrage');
+        return false;
+      }
+      App.installUpdate(latest);
+      return true;
     }
+    return false;
   }).catch(function (e) {
     App.update = { status: silent ? 'idle' : 'error', message: 'Vérification impossible : ' + e.message };
     App.refreshVisible();
+    return false;
   });
 };
 
-App.promptUpdate = function (latest) {
-  return new Promise(function (resolve) {
-    whenNoModal(function () {
-      Modal.menu('Mise à jour disponible', [
-        { label: 'Installer la version ' + latest.name, action: function () { App.installUpdate(latest); resolve(); } },
-        { label: 'Plus tard', action: resolve },
-        { label: 'Ignorer cette version', action: function () { Store.set('ota.ignoredBuild', latest.build); resolve(); } },
-      ], 'Version actuelle : ' + (window.APP_VERSION ? APP_VERSION.name : 'dev') + ' → nouvelle : ' + latest.name +
-        '. L\'appli redémarre en quelques secondes ; tes playlists et favoris sont conservés.');
-      // Retour = « Plus tard »
-      watchModalClosed(resolve);
-    });
-  });
+/** Écran plein de mise à jour : logo qui tourne + explication. Bloque la télécommande. */
+App.showUpdateScreen = function (latest) {
+  var el = document.getElementById('update-screen');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'update-screen';
+    document.body.appendChild(el);
+  }
+  el.innerHTML = '<div class="update-box"><div class="spinner"></div>' +
+    '<h1>Mise à jour en cours</h1>' +
+    '<p>Installation de la version <b>' + esc(latest.name) + '</b> (actuelle : ' + esc(window.APP_VERSION ? APP_VERSION.name : 'dev') + ').</p>' +
+    '<p class="sub">L\'appli redémarre toute seule dans quelques secondes. Tes playlists, favoris et réglages sont conservés.</p>' +
+    '<p class="update-step">Téléchargement…</p></div>';
+  el.classList.add('show');
+  App.blocking = true;
+  while (Modal.isOpen()) Modal.close();
+};
+
+App.hideUpdateScreen = function () {
+  var el = document.getElementById('update-screen');
+  if (el) el.classList.remove('show');
+  App.blocking = false;
 };
 
 App.installUpdate = function (latest) {
   if (!window.TVIPTV_LOADER) { toast('Mise à jour à distance indisponible dans cette version : réinstalle avec le script'); return; }
   App.update = { status: 'installing', latest: latest };
-  App.refreshVisible();
-  toast('Téléchargement de la version ' + latest.name + '…');
+  Store.set('ota.lastAttempt', { build: latest.build, time: Date.now() });
+  var top = App.top();
+  if (top && top.isPlayer) App.pop();
+  App.showUpdateScreen(latest);
+  var step = function (t) { var e = document.querySelector('#update-screen .update-step'); if (e) e.textContent = t; };
   fetch(latest.bundleUrl, { cache: 'no-store' })
     .then(function (r) { if (!r.ok) throw new Error('téléchargement (' + r.status + ')'); return r.json(); })
     .then(function (bundle) {
       if (!bundle || +bundle.build !== latest.build || typeof bundle.js !== 'string' || typeof bundle.css !== 'string' || bundle.js.length < 1000) {
         throw new Error('paquet de mise à jour invalide');
       }
+      step('Installation…');
       return TVIPTV_LOADER.saveOta({ build: +bundle.build, name: bundle.name, js: bundle.js, css: bundle.css, installed: Date.now() });
     })
     .then(function () {
-      toast('Version ' + latest.name + ' installée, redémarrage…');
-      setTimeout(function () { location.reload(); }, 1200);
+      step('Redémarrage…');
+      setTimeout(function () { location.reload(); }, 800);
     })
     .catch(function (e) {
+      App.hideUpdateScreen();
       App.update = { status: 'error', latest: latest, message: 'Échec de la mise à jour : ' + (e.message || e) };
       App.refreshVisible();
-      toast(App.update.message);
+      toast(App.update.message + ' — l\'appli continue avec la version ' + (window.APP_VERSION ? APP_VERSION.name : 'actuelle'));
     });
 };
 
@@ -116,14 +138,11 @@ App.remoteConfigUrl = function () {
   return (App.settings.remoteConfigUrl || window.REMOTE_CONFIG_URL || '').trim();
 };
 
-/** Lit et vérifie le fichier : { name, url } (lien M3U) ou { name, host, username, password }. */
-App.parseRemoteConfig = function (text) {
-  var c;
-  try { c = JSON.parse(text); } catch (e) { throw new Error('le fichier n\'est pas du JSON valide'); }
-  if (!c || typeof c !== 'object') throw new Error('contenu vide');
-  var p = c.playlist && typeof c.playlist === 'object' ? c.playlist : c;
+/** Un flux du fichier : { name, url } (lien M3U) ou { name, host, username, password }. */
+function parseRemotePlaylist(p, index) {
+  if (!p || typeof p !== 'object') throw new Error('flux n°' + (index + 1) + ' invalide');
   var data = {
-    name: String(p.name || 'Mon IPTV').trim(),
+    name: String(p.name || (index ? 'Flux ' + (index + 1) : 'Mon IPTV')).trim(),
     kind: p.host ? 'xtream' : 'm3u',
     url: String(p.url || '').trim(),
     host: String(p.host || '').trim(),
@@ -131,18 +150,76 @@ App.parseRemoteConfig = function (text) {
     password: String(p.password || p.pass || '').trim(),
     epg: String(p.epg || p.epgUrl || '').trim(),
   };
+  var label = '« ' + data.name + ' »';
   if (data.kind === 'xtream') {
-    if (!data.username || !data.password) throw new Error('il manque username ou password');
+    if (!data.username || !data.password) throw new Error(label + ' : il manque username ou password');
     if (!/^https?:\/\//i.test(data.host)) data.host = 'http://' + data.host;
   } else if (!/^https?:\/\//i.test(data.url)) {
-    throw new Error('il faut un « url » (lien M3U) ou un « host » (compte Xtream)');
+    throw new Error(label + ' : il faut un « url » (lien M3U) ou un « host » (compte Xtream)');
   }
   return data;
+}
+
+/**
+ * Lit le fichier. Deux formats :
+ *  - un seul flux : { "name": …, "host"/"url": … } ;
+ *  - plusieurs : { "active": "Principal", "playlists": [ {…}, {…} ] }.
+ * Renvoie { items: [flux avec id], activeId }.
+ */
+App.parseRemoteConfig = function (text) {
+  var c;
+  try { c = JSON.parse(text); } catch (e) { throw new Error('le fichier n\'est pas du JSON valide'); }
+  if (!c || typeof c !== 'object') throw new Error('contenu vide');
+  var multi = Array.isArray(c.playlists);
+  var raw = multi ? c.playlists : [c.playlist && typeof c.playlist === 'object' ? c.playlist : c];
+  if (!raw.length) throw new Error('aucun flux dans « playlists »');
+  var used = {};
+  var items = raw.map(function (p, i) {
+    var d = parseRemotePlaylist(p, i);
+    var id = multi ? 'remote-' + (normName(d.name) || i) : 'remote';
+    while (used[id]) id += '-' + (i + 1);
+    used[id] = true;
+    d.id = id;
+    return d;
+  });
+  var activeId = null;
+  if (c.active != null) {
+    var want = String(c.active).trim();
+    var hit = items.filter(function (d) { return d.name === want; })[0] || items.filter(function (d) { return normName(d.name) === normName(want); })[0];
+    if (hit) activeId = hit.id;
+  }
+  return { items: items, activeId: activeId };
 };
 
-function configFingerprint(d) {
-  return JSON.stringify([d.kind, d.url, d.host, d.username, d.password, d.epg, d.name]);
+function isRemoteId(id) { return id === 'remote' || String(id).indexOf('remote-') === 0; }
+
+function configFingerprint(cfg) {
+  return JSON.stringify([cfg.activeId, cfg.items.map(function (d) { return [d.id, d.name, d.kind, d.url, d.host, d.username, d.password, d.epg]; })]);
 }
+
+function credsOf(p) { return [p.kind || 'm3u', p.url || '', p.host || '', p.username || '', p.password || ''].join('\n'); }
+
+/** Liste lisible des changements par rapport aux flux déjà présents. */
+App.describeConfigChanges = function (cfg) {
+  var current = App.settings.playlists.filter(function (p) { return isRemoteId(p.id); });
+  var byId = {};
+  current.forEach(function (p) { byId[p.id] = p; });
+  var changes = [];
+  cfg.items.forEach(function (d) {
+    var old = byId[d.id];
+    if (!old) changes.push('« ' + d.name + ' » ajouté');
+    else if (credsOf(old) !== credsOf(d)) changes.push('« ' + d.name + ' » : ' + (old.host !== d.host || old.url !== d.url ? 'serveur modifié' : 'identifiants modifiés'));
+    else if (old.name !== d.name || (old.epgUrl || '') !== d.epg) changes.push('« ' + d.name + ' » modifié');
+  });
+  current.forEach(function (p) {
+    if (!cfg.items.some(function (d) { return d.id === p.id; })) changes.push('« ' + p.name + ' » retiré');
+  });
+  if (cfg.activeId && cfg.activeId !== App.settings.activeId) {
+    var a = cfg.items.filter(function (d) { return d.id === cfg.activeId; })[0];
+    changes.push('flux actif : « ' + a.name + ' »');
+  }
+  return changes;
+};
 
 /** Cherche un changement du fichier de configuration et propose de l'appliquer. */
 App.checkRemoteConfig = function (prompt, manual) {
@@ -155,26 +232,38 @@ App.checkRemoteConfig = function (prompt, manual) {
     .catch(function () { throw new Error('fichier injoignable'); })
     .then(function (r) { if (!r.ok) throw new Error('le serveur répond ' + r.status); return r.text(); })
     .then(function (text) {
-      var data = App.parseRemoteConfig(text);
-      var fp = configFingerprint(data);
-      App.remoteConfig = { status: 'ok', checked: Date.now(), data: data };
-      var current = App.settings.playlists.filter(function (p) { return p.id === 'remote'; })[0];
-      var applied = Store.get('remoteConfig.applied', null) === fp && current;
-      if (applied) { App.remoteConfig.status = 'uptodate'; App.refreshVisible(); return; }
+      var cfg = App.parseRemoteConfig(text);
+      var fp = configFingerprint(cfg);
+      App.remoteConfig = { status: 'ok', checked: Date.now(), data: cfg };
+      // Fichier inchangé depuis la dernière application : rien à proposer (même si on a basculé
+      // entre-temps sur un autre flux ou modifié une playlist dans l'appli).
+      if (Store.get('remoteConfig.applied', null) === fp && App.settings.playlists.some(function (p) { return isRemoteId(p.id); })) {
+        App.remoteConfig.status = 'uptodate';
+        App.refreshVisible();
+        return;
+      }
+      var changes = App.describeConfigChanges(cfg);
+      // Rien de nouveau par rapport à ce qui est déjà dans l'appli.
+      if (!changes.length) {
+        Store.set('remoteConfig.applied', fp);
+        App.remoteConfig.status = 'uptodate';
+        App.refreshVisible();
+        return;
+      }
       // Première configuration (aucune playlist) : appliquée directement.
-      if (!App.settings.playlists.length) { App.applyRemoteConfig(data, fp); return; }
+      if (!App.settings.playlists.length) { App.applyRemoteConfig(cfg, fp); return; }
       App.remoteConfig.status = 'available';
+      App.remoteConfig.changes = changes;
       App.refreshVisible();
       if (!prompt) return;
       if (!manual && Store.get('remoteConfig.ignored', null) === fp) return;
       return new Promise(function (resolve) {
         whenNoModal(function () {
-          var target = data.kind === 'xtream' ? 'Compte Xtream ' + data.username + ' sur ' + hostOf(data.host) : hostOf(data.url);
           Modal.menu('Nouvelle configuration IPTV', [
-            { label: 'Appliquer', action: function () { App.applyRemoteConfig(data, fp); resolve(); } },
+            { label: 'Appliquer', action: function () { App.applyRemoteConfig(cfg, fp); resolve(); } },
             { label: 'Plus tard', action: resolve },
             { label: 'Ignorer ce changement', action: function () { Store.set('remoteConfig.ignored', fp); resolve(); } },
-          ], '« ' + data.name + ' » · ' + target + '. La playlist actuelle sera remplacée par celle-ci.');
+          ], changes.slice(0, 5).join(' · ') + (changes.length > 5 ? ' · …' : ''));
           watchModalClosed(resolve);
         });
       });
@@ -186,11 +275,46 @@ App.checkRemoteConfig = function (prompt, manual) {
     });
 };
 
-App.applyRemoteConfig = function (data, fp) {
+/** Remplace les flux gérés à distance (les playlists ajoutées à la main ne sont pas touchées). */
+App.applyRemoteConfig = function (cfg, fp) {
+  var s = App.settings;
+  var before = {};
+  s.playlists.forEach(function (p) { before[p.id] = p; });
+  var active = App.activePlaylist();
+  var activeBefore = active ? active.id : null;
+  var activeTouched = false;
+
+  var remotes = cfg.items.map(function (d) {
+    var p = { id: d.id, name: d.name, kind: d.kind, url: d.url, host: d.host, username: d.username, password: d.password, epgUrl: d.epg };
+    var old = before[d.id];
+    if (old && credsOf(old) !== credsOf(p)) {
+      DB.del('pl:' + p.id); DB.del('xt:' + p.id); DB.del('epg:' + p.id); Store.set('plmeta:' + p.id, {});
+      if (p.id === activeBefore) activeTouched = true;
+    } else if (old && (old.epgUrl || '') !== p.epgUrl) {
+      DB.del('epg:' + p.id);
+      if (p.id === activeBefore) activeTouched = true;
+    }
+    return p;
+  });
+  s.playlists.forEach(function (p) {
+    if (isRemoteId(p.id) && !cfg.items.some(function (d) { return d.id === p.id; })) {
+      DB.del('pl:' + p.id); DB.del('xt:' + p.id); DB.del('epg:' + p.id);
+    }
+  });
+  s.playlists = remotes.concat(s.playlists.filter(function (p) { return !isRemoteId(p.id); }));
+  if (cfg.activeId) s.activeId = cfg.activeId;
+  else if (!s.playlists.some(function (p) { return p.id === s.activeId; })) s.activeId = s.playlists[0].id;
   Store.set('remoteConfig.applied', fp);
+  App.save();
   App.remoteConfig.status = 'uptodate';
-  App.savePlaylist('remote', data);
-  toast('Configuration appliquée : ' + data.name);
+  toast('Configuration appliquée : ' + remotes.length + ' flux');
+  if (s.activeId !== activeBefore || activeTouched || !App.content) {
+    App.autoResumeDone = true;
+    App.section = 'live';
+    App.loadActive();
+  } else {
+    App.refreshVisible();
+  }
 };
 
 /* ================================================================== Au démarrage */
@@ -207,8 +331,8 @@ function watchModalClosed(resolve) {
 }
 
 App.startupChecks = function () {
-  // D'abord la configuration (elle peut changer la playlist), puis la mise à jour de l'appli.
-  App.checkRemoteConfig(true, false)
-    .then(function () { return App.checkUpdate(true, true, false); })
+  // D'abord la mise à jour de l'appli (installée d'office, l'appli redémarre), puis la configuration.
+  App.checkUpdate(true, true)
+    .then(function (updating) { if (!updating) return App.checkRemoteConfig(true, false); })
     .catch(function () { });
 };

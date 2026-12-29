@@ -42,6 +42,16 @@ var Xtream = (function () {
     });
   }
 
+  /** Vérifie que le compte répond et qu'il est actif (sans rien télécharger d'autre). */
+  function checkAccount(acc) {
+    return api(acc, null).then(function (info) {
+      var u = info && info.user_info;
+      if (!u || String(u.auth) !== '1') throw new Error('identifiants refusés');
+      if (u.status && u.status !== 'Active') throw new Error('abonnement ' + ({ Expired: 'expiré', Banned: 'banni', Disabled: 'désactivé' }[u.status] || u.status));
+      return u;
+    });
+  }
+
   /** Télécharge tout le catalogue (sans les épisodes, chargés à l'ouverture d'une série). */
   function download(acc, onProgress) {
     var raw = { host: acc.host, user: acc.user, pass: acc.pass };
@@ -193,7 +203,7 @@ var Xtream = (function () {
     });
   }
 
-  return { fromPlaylist: fromPlaylist, download: download, build: build, loadEpisodes: loadEpisodes, shortEpg: shortEpg };
+  return { fromPlaylist: fromPlaylist, checkAccount: checkAccount, download: download, build: build, loadEpisodes: loadEpisodes, shortEpg: shortEpg };
 })();
 
 if (typeof module !== 'undefined') module.exports = Xtream;

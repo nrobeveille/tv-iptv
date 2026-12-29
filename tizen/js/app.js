@@ -313,6 +313,7 @@ App.setContent = function (content, p) {
   App.renderHome();
   App.loadEpg(p, false);
   App.maybeResume();
+  if (App.resumeAfterSwitch) App.resumeAfterSwitch();
 };
 
 App.refreshPlaylist = function () {
@@ -407,6 +408,8 @@ App.downloadPlaylist = function (p, silent, token) {
     App.load = { loading: false, progress: null, error: e.message || 'Téléchargement impossible' };
     if (hadContent && !silent) toast(App.load.error);
     App.renderHome();
+    // Playlist inutilisable : on propose le flux suivant (s'il y en a un).
+    if (!App.content && App.offerFailover) App.offerFailover(App.load.error);
   });
 };
 
@@ -569,7 +572,7 @@ App.buildHome = function () {
   el.className = 'screen home';
   el.innerHTML =
     '<nav class="sidebar"><div class="brand">IPTV</div><div class="pl-name"></div><div class="nav-list"></div>' +
-    '<div class="clock"></div><div class="status"></div></nav><main class="main"></main>';
+    '<div class="clock"></div><div class="version"></div><div class="status"></div></nav><main class="main"></main>';
   var home = { el: el, zones: {}, neighbors: {}, zone: 'nav' };
   home.zones.nav = new ListZone(el.querySelector('.nav-list'), {
     rowHeight: 76,
@@ -598,6 +601,8 @@ App.buildHome = function () {
 App.renderClock = function () {
   var c = App.home && App.home.el.querySelector('.clock');
   if (c) c.textContent = fmtTime(Date.now());
+  var v = App.home && App.home.el.querySelector('.version');
+  if (v) v.textContent = 'Version ' + (window.APP_VERSION ? APP_VERSION.name : 'dev');
 };
 
 App.renderNav = function () {
@@ -1116,6 +1121,8 @@ var Sections = {
       out.push({ title: 'Au démarrage, reprendre la dernière chaîne', value: s.resumeLast ? 'Oui' : 'Non', action: function () {
         s.resumeLast = !s.resumeLast; App.save(); rebuild();
       } });
+      out.push({ title: 'En cas de panne, proposer le flux suivant', sub: 'Avec plusieurs playlists : bascule automatique au bout de 10 s si personne ne répond',
+        value: s.failover === false ? 'Non' : 'Oui', action: function () { s.failover = s.failover === false; App.save(); rebuild(); } });
       out.push({ title: 'Effacer les chaînes récentes', action: function () {
         s.recents = []; s.lastChannel = null; App.save(); App.invalidate(['live']); toast('Historique effacé');
       } });
@@ -1123,7 +1130,7 @@ var Sections = {
       var u = App.update, av = window.APP_VERSION || { name: 'dev' }, v = av.name;
       var pkg = window.PACKAGE_VERSION ? PACKAGE_VERSION.name : 'dev';
       var origin = av.ota ? 'mise à jour à distance' + (av.installed ? ' du ' + new Date(av.installed).toLocaleDateString('fr-FR') : '') : 'version installée';
-      var upd = { title: 'Rechercher une mise à jour', sub: 'Version ' + v + ' (' + origin + ')', action: function () { App.checkUpdate(false, true, true); } };
+      var upd = { title: 'Rechercher une mise à jour', sub: 'Version ' + v + ' (' + origin + ')', action: function () { App.checkUpdate(false, true); } };
       if (u.status === 'checking') upd = { title: 'Recherche d\'une mise à jour…', sub: 'Version ' + v };
       else if (u.status === 'installing') upd = { title: 'Installation de la version ' + u.latest.name + '…', sub: 'L\'appli va redémarrer', highlight: true };
       else if (u.status === 'uptodate') upd.sub = 'Tu as la dernière version (' + v + ', ' + origin + ')';
@@ -1133,6 +1140,7 @@ var Sections = {
         sub: 'Version actuelle : ' + v + ' · l\'appli redémarre, tes réglages sont conservés',
         action: function () { App.installUpdate(u.latest); },
       };
+      out.splice(out.length, 0, { title: 'Version de l\'application', value: v, sub: av.ota ? 'Mise à jour à distance · paquet installé : ' + pkg : 'Paquet installé' });
       out.push(upd);
       if (av.ota) {
         out.push({ title: 'Revenir à la version installée (' + pkg + ')', sub: 'Si une mise à jour pose problème', action: function () {
@@ -1160,7 +1168,7 @@ var Sections = {
           highlight: rc.status === 'available',
           sub: rc.status === 'error' ? '⚠ ' + rc.message :
             rc.status === 'uptodate' ? 'À jour (vérifié ' + ago(rc.checked) + ')' :
-            rc.status === 'available' ? 'Changement trouvé : « ' + rc.data.name + ' »' : 'Vérifiée à chaque démarrage',
+            rc.status === 'available' ? 'Changements : ' + (rc.changes || []).join(' · ') : 'Vérifiée à chaque démarrage',
           action: function () { App.checkRemoteConfig(true, true); },
         });
       }
@@ -1390,6 +1398,7 @@ App.handleKey = (function () {
   return {
     down: function (e) {
       var code = e.keyCode;
+      if (App.blocking) { e.preventDefault(); return; } // mise à jour en cours
       if (Modal.isOpen()) { e.preventDefault(); if (code !== Keys.ENTER || !e.repeat) Modal.key(code); return; }
       var screen = App.top();
       if (!screen) return;
@@ -1416,7 +1425,7 @@ App.handleKey = (function () {
       }
     },
     up: function (e) {
-      if (e.keyCode !== Keys.ENTER) return;
+      if (App.blocking || e.keyCode !== Keys.ENTER) return;
       enterDown = false;
       if (!longTimer) return; // appui long déjà traité
       clearTimeout(longTimer);
@@ -1454,7 +1463,7 @@ App.start = function () {
   // Démarrage réussi : le lanceur garde cette version.
   setTimeout(function () { if (window.TVIPTV_LOADER) TVIPTV_LOADER.markOk(); }, 3000);
   // Configuration à distance et mise à jour de l'appli, proposées au démarrage.
-  setTimeout(function () { if (App.startupChecks) App.startupChecks(); }, 1500);
+  setTimeout(function () { if (App.startupChecks) App.startupChecks(); }, 300);
 };
 
 // Sans le lanceur (anciens paquets, tests), l'appli démarre d'elle-même.

@@ -136,10 +136,12 @@ Chaque push sur `main` qui touche `tizen/` est compilé par GitHub Actions et pu
 release `tizen-v1.0.N`, avec le `.wgt`, les scripts et **`tv-iptv-bundle.json`** (tout le code
 de l'appli dans un fichier).
 
-**Au démarrage**, l'appli regarde sur GitHub s'il y a une version plus récente et propose :
-*Installer* · *Plus tard* · *Ignorer cette version*. En choisissant *Installer*, elle télécharge
-le nouveau code (≈ 150 Ko), l'enregistre sur la TV et redémarre : pas besoin de PC. Les
-playlists, favoris et réglages sont conservés. Aussi depuis **Paramètres → Mise à jour**.
+**Au démarrage**, l'appli regarde sur GitHub s'il y a une version plus récente et, si oui,
+**l'installe d'office** : écran « Mise à jour en cours » (logo de chargement + explication),
+téléchargement du nouveau code (≈ 150 Ko), redémarrage automatique. Pas besoin de PC ; les
+playlists, favoris et réglages sont conservés. Si le téléchargement échoue, l'appli continue
+avec sa version actuelle et réessaiera au prochain démarrage. Le numéro de version est affiché
+sur l'accueil (sous l'heure) et dans **Paramètres → Mise à jour**.
 
 Comment ça marche : le paquet installé contient un **lanceur** (`js/loader.js`) qui lance soit
 le code livré dans le paquet, soit la dernière version téléchargée si elle est plus récente.
@@ -172,17 +174,40 @@ chaque démarrage un petit fichier JSON hébergé où tu veux, et propose le cha
 (*Appliquer* · *Plus tard* · *Ignorer ce changement*). S'il n'y a encore aucune playlist, la
 configuration est appliquée directement.
 
-Contenu du fichier, au choix :
+Contenu du fichier — **un seul flux** :
 
 ```json
 { "name": "Mon IPTV", "host": "http://serveur.com:8080", "username": "identifiant", "password": "motdepasse" }
 ```
 
+ou un lien M3U : `{ "name": "Mon IPTV", "url": "http://serveur.com/get.php?username=…&password=…&type=m3u_plus" }`
+
+**Plusieurs flux** (le flux actif est choisi par `active`) :
+
 ```json
-{ "name": "Mon IPTV", "url": "http://serveur.com/get.php?username=…&password=…&type=m3u_plus&output=ts" }
+{
+  "active": "Principal",
+  "playlists": [
+    { "name": "Principal", "host": "http://serveur1.com", "username": "…", "password": "…" },
+    { "name": "Secours", "url": "http://serveur2.com/get.php?username=…&password=…&type=m3u_plus" }
+  ]
+}
 ```
 
-(`"epg": "https://…/guide.xml"` en plus si tu veux forcer un guide TV.)
+Chaque flux devient une playlist de l'appli, reconnue par son `name` : modifier les identifiants
+de « Secours » ne touche qu'elle ; un flux retiré du fichier est retiré de l'appli ; les playlists
+ajoutées à la main sur la TV ne sont jamais touchées. La proposition au démarrage résume les
+changements (« Principal : identifiants modifiés · Secours ajouté »). Rien n'est proposé tant
+que le fichier ne change pas. (`"epg": "https://…"` possible sur chaque flux.)
+
+### Bascule vers le flux suivant en cas de panne
+
+Avec plusieurs flux (fichier ou ajoutés à la main), si le flux actif ne marche plus — la
+playlist ne se charge pas (serveur injoignable, identifiants refusés, abonnement expiré), une
+chaîne échoue et le compte Xtream ne répond plus, ou 2 chaînes différentes échouent en moins
+de 5 min — l'appli propose *Passer à « Secours »* · *Réessayer* · *Rester*, et **bascule toute
+seule au bout de 10 s** si personne ne répond. La chaîne regardée est relancée sur le nouveau
+flux. Désactivable dans **Paramètres → Lecture**.
 
 **Où l'héberger :**
 - **Gist secret** (le plus simple) : <https://gist.github.com> → *Create secret gist* avec un

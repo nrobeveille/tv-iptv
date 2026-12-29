@@ -12,5 +12,6 @@ window.TVIPTV_FILES = {
     'js/player-screen.js',
     'js/app.js',
     'js/ota.js',
+    'js/failover.js',
   ],
 };

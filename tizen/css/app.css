@@ -132,6 +132,7 @@ h2 { font-size: 32px; font-weight: 600; margin: 0 0 8px; }
 .row.focused .nav-item { color: var(--focus-text); }
 .dot { width: 14px; height: 14px; border-radius: 7px; background: var(--accent); margin-left: auto; }
 .clock { margin-top: auto; font-size: 44px; font-weight: 300; padding-left: 18px; }
+.version { color: var(--faint); font-size: 16px; padding: 2px 18px 0; }
 .status { color: var(--faint); font-size: 17px; padding: 6px 18px 0; min-height: 26px; }
 
 .main { flex: 1; position: relative; height: 1080px; }
@@ -281,3 +282,20 @@ h2 { font-size: 32px; font-weight: 600; margin: 0 0 8px; }
   z-index: 20; opacity: 0; transition: opacity 0.25s, transform 0.25s; pointer-events: none; max-width: 1400px;
 }
 #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+/* ------------------------------------------------------------ Mise à jour (écran plein) */
+#update-screen {
+  position: absolute; inset: 0; z-index: 50; background: var(--bg);
+  display: none; align-items: center; justify-content: center; text-align: center;
+}
+#update-screen.show { display: flex; }
+#update-screen .update-box { width: 900px; }
+#update-screen h1 { font-size: 46px; margin: 34px 0 14px; }
+#update-screen p { font-size: 25px; color: #fff; margin: 8px 0; }
+#update-screen p.sub { color: var(--subtle); font-size: 21px; }
+#update-screen .update-step { color: var(--accent); font-size: 22px; margin-top: 26px; }
+#update-screen .spinner {
+  width: 110px; height: 110px; margin: 0 auto; border-radius: 50%;
+  border: 9px solid rgba(255, 255, 255, 0.15); border-top-color: var(--accent);
+  animation: spin 0.9s linear infinite;
+}

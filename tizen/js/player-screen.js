@@ -60,7 +60,7 @@ PlayerScreen.prototype.start = function () {
   Player.open(c.url, { live: live, startMs: startMs, userAgent: c.ua || App.userAgent() }, {
     state: function (s) {
       self.playing = s === 'PLAYING';
-      if (self.playing) { self.retries = 0; self.setError(null); }
+      if (self.playing) { self.retries = 0; self.setError(null); if (App.reportPlaybackOk) App.reportPlaybackOk(); }
       if (!live) self.renderControls();
     },
     buffering: function (b) { self.el.classList.toggle('buffering', !!b); },
@@ -90,6 +90,7 @@ PlayerScreen.prototype.onError = function (code) {
     /PERMISSION|FORBIDDEN|403|401/i.test(c) ? 'Flux refusé par le serveur (abonnement, trop d\'écrans ?)' :
     'Lecture impossible (' + c + ')';
   this.setError(msg, true);
+  if (App.reportPlaybackFailure) App.reportPlaybackFailure(this.channel(), msg);
 };
 
 PlayerScreen.prototype.setError = function (msg, final) {
