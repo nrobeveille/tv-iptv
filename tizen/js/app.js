@@ -2,7 +2,7 @@
 'use strict';
 
 var GITHUB_REPO = 'nrobeveille/tv-iptv';
-var PLAYLIST_MAX_AGE = 24 * 3600000;
+var SMALL_CATALOG = 5000; // « Toutes les chaînes » n'est proposé qu'en dessous
 var EPG_MAX_AGE = 12 * 3600000;
 
 var USER_AGENTS = {
@@ -24,8 +24,8 @@ var SECTIONS = [
 
 var App = {
   settings: null,
-  content: null,
-  guide: new EPG.Guide({}),
+  catalog: null,
+  guide: new EPG.Guide(null),
   load: { loading: false, progress: null, error: null },
   epgState: { loading: false, error: null, url: null },
   update: { status: 'idle', latest: null, message: null },
@@ -92,167 +92,13 @@ function fuzzyTolerance(len) { return len <= 4 ? 0 : len <= 8 ? 1 : len <= 15 ? 
 function digitsOf(s) { return (s.match(/\d+/g) || []).join(','); }
 function mediaKey(it) {
   if (!it) return '';
+  if (it.snap) return it.snap.k;
   if (it.episodes) return 'series:' + normName(it.name);
   if (it.type === 'series' && it.seriesName) return 'ep:' + normName(it.seriesName) + ':' + it.season + ':' + it.episode;
   return (it.type || 'live') + ':' + normName(it.name);
 }
 
-/** Retrouve une chaîne ou un film par sa clé stable dans la playlist actuelle. */
-App.lookup = function (key) {
-  var c = App.content;
-  if (!c || !key) return null;
-  if (!c.byMediaKey) {
-    c.byMediaKey = new Map();
-    c.allMovies.forEach(function (m) { var k = mediaKey(m); if (!c.byMediaKey.has(k)) c.byMediaKey.set(k, m); });
-    c.allLive.forEach(function (l) { var k = mediaKey(l); if (!c.byMediaKey.has(k)) c.byMediaKey.set(k, l); });
-  }
-  return c.byMediaKey.get(key) || null;
-};
-
-/**
- * Après un changement de playlist : chaque favori / chaîne récente / reprise de lecture dont le
- * nom n'existe plus exactement est associé à la chaîne au nom le plus proche (Levenshtein),
- * à condition d'avoir les mêmes numéros (France 2 ≠ France 3) et un seul candidat le plus
- * proche. L'association est enregistrée : elle n'est faite qu'une fois.
- */
-App.reconcileKeys = function (content) {
-  var index = { live: new Map(), movie: new Map(), series: new Map() };
-  content.allLive.forEach(function (c) { index.live.set(normName(c.name), true); });
-  content.allMovies.forEach(function (c) { index.movie.set(normName(c.name), true); });
-  content.allSeries.forEach(function (c) { index.series.set(normName(c.name), true); });
-  var lists = {};
-  Object.keys(index).forEach(function (t) {
-    lists[t] = [];
-    index[t].forEach(function (v, name) { lists[t].push(name); });
-  });
-  var cache = {};
-
-  function closest(type, name) {
-    var ck = type + '|' + name;
-    if (ck in cache) return cache[ck];
-    var result = null;
-    if (!index[type].has(name)) {
-      var max = fuzzyTolerance(name.length), digits = digitsOf(name);
-      if (max > 0) {
-        var best = max + 1, found = null, tie = false;
-        lists[type].forEach(function (cand) {
-          if (Math.abs(cand.length - name.length) > max || digitsOf(cand) !== digits) return;
-          var d = levenshtein(name, cand, Math.min(max, best));
-          if (d > max) return;
-          if (d < best) { best = d; found = cand; tie = false; }
-          else if (d === best && cand !== found) tie = true;
-        });
-        if (found && !tie) result = found;
-      }
-    }
-    cache[ck] = result;
-    return result;
-  }
-
-  /** Nouvelle clé si le nom a légèrement changé, sinon null. */
-  function remap(key) {
-    var m = /^(live|movie|series):(.*)$/.exec(key);
-    if (m) { var n = closest(m[1], m[2]); return n ? m[1] + ':' + n : null; }
-    var e = /^ep:(.*):(\d+):(\d+)$/.exec(key);
-    if (e) { var sn = closest('series', e[1]); return sn ? 'ep:' + sn + ':' + e[2] + ':' + e[3] : null; }
-    return null;
-  }
-
-  var s = App.settings, matched = 0;
-  function fixList(list, countIt) {
-    var out = [];
-    list.forEach(function (k) {
-      var n = remap(k);
-      if (n) { if (countIt) matched++; k = n; }
-      if (out.indexOf(k) < 0) out.push(k);
-    });
-    return out;
-  }
-  var before = JSON.stringify([s.favorites, s.recents, s.lastChannel]);
-  s.favorites = fixList(s.favorites, true);
-  s.recents = fixList(s.recents, false);
-  if (s.lastChannel) s.lastChannel = remap(s.lastChannel) || s.lastChannel;
-  if (JSON.stringify([s.favorites, s.recents, s.lastChannel]) !== before) App.save();
-
-  var all = App.positions.load(), posChanged = false;
-  Object.keys(all).forEach(function (k) {
-    var n = remap(k);
-    if (n && n !== k) { if (!all[n]) all[n] = all[k]; delete all[k]; posChanged = true; }
-  });
-  if (posChanged) Store.set('positions', all);
-  if (matched) toast(matched + ' favori' + (matched > 1 ? 's associés' : ' associé') + ' aux nouveaux noms de la playlist');
-  return matched;
-};
-
-App.isFav = function (item) { return App.settings.favorites.indexOf(mediaKey(item)) >= 0; };
-
-App.toggleFav = function (item) {
-  var key = mediaKey(item), label = item.name;
-  var f = App.settings.favorites;
-  var i = f.indexOf(key);
-  if (i >= 0) { f.splice(i, 1); toast('« ' + label + ' » retiré des favoris'); }
-  else { f.push(key); toast('« ' + label + ' » ajouté aux favoris'); }
-  App.save();
-  App.invalidate(['favorites']);
-  App.refreshVisible();
-};
-
-App.addRecent = function (ch) {
-  if (ch.type !== 'live') return;
-  var key = mediaKey(ch);
-  var r = App.settings.recents.filter(function (k) { return k !== key; });
-  r.unshift(key);
-  App.settings.recents = r.slice(0, 30);
-  App.settings.lastChannel = key;
-  App.save();
-};
-
-/**
- * Anciennes clés (adresses des flux) → clés stables, pour ne pas perdre les favoris, l'historique
- * et la reprise de lecture enregistrés avant ce changement.
- */
-App.migrateKeys = function (content) {
-  var s = App.settings, changed = false;
-  var epByUrl = null;
-  function resolve(old) {
-    if (/^https?:\/\//i.test(old)) {
-      var it = content.byKey.get(old);
-      if (!it) {
-        if (!epByUrl) {
-          epByUrl = new Map();
-          content.allSeries.forEach(function (sr) { sr.episodes.forEach(function (e) { epByUrl.set(e.url, e); }); });
-        }
-        it = epByUrl.get(old);
-      }
-      return it ? mediaKey(it) : null;
-    }
-    if (/^xseries:/.test(old) || /^series:.*:/.test(old)) {
-      var sr = content.seriesByKey.get(old);
-      return sr ? mediaKey(sr) : null;
-    }
-    return null;
-  }
-  function convertList(list) {
-    var out = [];
-    list.forEach(function (k) {
-      var n = resolve(k);
-      if (n) changed = true;
-      n = n || k;
-      if (out.indexOf(n) < 0) out.push(n);
-    });
-    return out;
-  }
-  s.favorites = convertList(s.favorites);
-  s.recents = convertList(s.recents);
-  if (s.lastChannel) { var lc = resolve(s.lastChannel); if (lc) { s.lastChannel = lc; changed = true; } }
-  var all = App.positions.load(), posChanged = false;
-  Object.keys(all).forEach(function (k) {
-    var n = resolve(k);
-    if (n && n !== k) { if (!all[n]) all[n] = all[k]; delete all[k]; posChanged = true; }
-  });
-  if (posChanged) Store.set('positions', all);
-  if (changed) App.save();
-};
+/* Favoris, récents et dernière chaîne : voir favorites.js */
 
 /** Position de lecture des films / épisodes : { url: [ms, pourcentage] }. */
 App.positions = {
@@ -276,12 +122,32 @@ App.positions = {
 
 /* ================================================================== Playlist et guide */
 
+App.isPlaying = function () { var t = App.top(); return !!(t && t.isPlayer); };
+
+/** Supprime tout ce qui est en cache pour une playlist (catalogue, guide, anciens formats). */
+App.dropCaches = function (id) {
+  DB.delPrefix('cat:' + id + ':');
+  DB.delPrefix('epg:' + id + ':');
+  DB.del('pl:' + id); DB.del('xt:' + id); DB.del('epg:' + id);
+  Store.set('plmeta:' + id, {});
+};
+
+App.progressFn = function (token, silent) {
+  return function (msg) {
+    if (token !== App.loadToken || silent) return;
+    App.load.progress = msg;
+    App.renderStatus();
+  };
+};
+
 App.loadActive = function () {
   var token = ++App.loadToken;
   var p = App.activePlaylist();
-  App.content = null;
-  App.guide = new EPG.Guide({});
+  if (App.catalog) App.catalog.close();
+  App.catalog = null;
+  App.guide = new EPG.Guide(null);
   App.shortEpg = {};
+  App.epgDeferred = null;
   App.epgState = { loading: false, error: null, url: null };
   App.invalidate();
   if (!p) {
@@ -291,179 +157,186 @@ App.loadActive = function () {
   }
   App.load = { loading: true, progress: 'Ouverture de la playlist…', error: null };
   App.renderHome();
-  var acc = Xtream.fromPlaylist(p);
-  return Promise.all([acc ? DB.get('xt:' + p.id) : Promise.resolve(null), DB.get('pl:' + p.id)]).then(function (cached) {
+  var cat = new Catalog(p);
+  return cat.open(App.progressFn(token)).then(function (r) {
+    if (token !== App.loadToken) { cat.close(); return; }
+    App.setCatalog(cat, p);
+    if (r.stale) App.refreshPlaylist(true);
+  }).catch(function (e) {
     if (token !== App.loadToken) return;
-    var raw = cached[0], text = cached[1];
-    if (!raw && !text) return App.downloadPlaylist(p, false, token);
-    return nextFrame().then(function () {
-      App.setContent(raw ? Xtream.build(raw) : M3U.parse(text), p);
-      var meta = Store.get('plmeta:' + p.id, {});
-      if (Date.now() - (meta.updated || 0) > PLAYLIST_MAX_AGE) App.downloadPlaylist(p, true, token);
-    });
+    App.load = { loading: false, progress: null, error: (e && e.message) || 'Téléchargement impossible' };
+    App.renderHome();
+    // Playlist inutilisable : on propose le flux suivant (s'il y en a un).
+    if (App.offerFailover) App.offerFailover(App.load.error);
   });
 };
 
-App.setContent = function (content, p) {
-  App.content = content;
-  App.migrateKeys(content);
-  App.reconcileKeys(content);
+App.setCatalog = function (cat, p) {
+  App.catalog = cat;
+  cat.onChange = function (what) {
+    if (App.catalog !== cat) return;
+    if (what === 'counts') {
+      clearTimeout(App.countsTimer);
+      App.countsTimer = setTimeout(App.refreshVisible, 600);
+      if (!cat.liveDone && cat.fullyCached(['live'])) {
+        // Toutes les chaînes sont en cache : guide TV et favoris des autres flux.
+        cat.liveDone = true;
+        if (App.epgDeferred) App.loadEpg(App.epgDeferred, false);
+        App.reconcileSnaps();
+      }
+    } else if (what === 'complete') {
+      App.reconcileSnaps();
+      App.refreshVisible();
+    }
+  };
   App.load = { loading: false, progress: null, error: null };
+  App.favSet = null;
   App.invalidate();
   App.renderHome();
-  App.loadEpg(p, false);
+  setTimeout(function () { if (App.catalog === cat) App.loadEpg(p, false); }, 1500);
   App.maybeResume();
   if (App.resumeAfterSwitch) App.resumeAfterSwitch();
+  App.reconcileSnaps();
+  cat.prefetch(App.isPlaying);
 };
 
-App.refreshPlaylist = function () {
-  var p = App.activePlaylist();
-  if (!p || App.load.loading) return;
-  App.downloadPlaylist(p, false, App.loadToken);
+/** Actualise la playlist. silent === true : en arrière-plan (cache de plus de 24 h). */
+App.refreshPlaylist = function (silent) {
+  silent = silent === true;
+  var p = App.activePlaylist(), cat = App.catalog;
+  if (!p) return;
+  if (!cat) { App.loadActive(); return; }
+  if (App.load.loading) return;
+  var token = App.loadToken;
+  App.load = { loading: true, progress: 'Mise à jour…', error: null };
+  App.renderStatus();
+  cat.download(App.progressFn(token, silent), !silent).then(function () {
+    if (token !== App.loadToken) return;
+    App.load = { loading: false, progress: null, error: null };
+    Store.set('plmeta:' + p.id, { updated: Date.now() });
+    if (!silent) toast('Playlist à jour : ' + App.countsLabel());
+    App.invalidate();
+    App.renderHome();
+    cat.prefetch(App.isPlaying);
+    App.reconcileSnaps();
+  }).catch(function (e) {
+    if (token !== App.loadToken) return;
+    App.load = { loading: false, progress: null, error: (e && e.message) || 'Téléchargement impossible' };
+    if (!silent) toast(App.load.error);
+    App.renderHome();
+  });
 };
 
-/** Télécharge le texte d'une URL en signalant la progression. */
-function fetchText(url, onProgress) {
-  return fetch(url, { cache: 'no-store' }).catch(function () {
-    throw new Error('Serveur injoignable (adresse, connexion ou accès refusé)');
-  }).then(function (res) {
-    if (res.status === 401 || res.status === 403) throw new Error('Accès refusé (' + res.status + ') : identifiants ou abonnement à vérifier');
-    if (res.status === 404) throw new Error('Introuvable (404) : vérifie l\'adresse');
+/** « 1 234 chaînes · 18 000 films · … » (au moins N tant que tout n'est pas compté). */
+App.countsLabel = function () {
+  var c = App.catalog;
+  if (!c || !c.index) return '';
+  var parts = [];
+  [['live', 'chaîne', 'chaînes'], ['movie', 'film', 'films'], ['series', 'série', 'séries']].forEach(function (d) {
+    var t = c.total(d[0]);
+    if (!t.categories) return;
+    if (t.complete) parts.push(t.count + ' ' + (t.count > 1 ? d[2] : d[1]));
+    else if (t.count) parts.push('au moins ' + t.count + ' ' + d[2]);
+    else parts.push(t.categories + ' catégories de ' + d[2]);
+  });
+  return parts.join(' · ');
+};
+
+/** Télécharge le texte d'une URL (guide TV sur les anciennes TV). */
+function fetchText(url) {
+  return fetch(url, { cache: 'no-store' }).then(function (res) {
     if (!res.ok) throw new Error('Erreur du serveur (' + res.status + ')');
-    if (!res.body || !res.body.getReader) return res.text();
-    var reader = res.body.getReader();
-    var decoder = new TextDecoder('utf-8');
-    var parts = [];
-    var total = 0;
-    function pump() {
-      return reader.read().then(function (r) {
-        if (r.done) { parts.push(decoder.decode()); return parts.join(''); }
-        total += r.value.length;
-        parts.push(decoder.decode(r.value, { stream: true }));
-        if (onProgress) onProgress(total);
-        return pump();
-      });
-    }
-    return pump();
+    return res.text();
   });
 }
 
-App.downloadPlaylist = function (p, silent, token) {
-  var hadContent = !!App.content;
-  var showProgress = !silent || !hadContent;
-  if (showProgress) {
-    App.load = { loading: true, progress: 'Téléchargement…', error: null };
-    App.renderHome();
-  }
-  var progress = function (msg) {
-    if (!showProgress) return;
-    App.load.progress = msg;
-    App.renderStatus();
-  };
-  var done = function (content, cacheKey, cacheValue) {
-    if (token !== App.loadToken) return;
-    if (content.isEmpty) throw new Error('La playlist est vide');
-    DB.del(cacheKey === 'xt:' + p.id ? 'pl:' + p.id : 'xt:' + p.id);
-    DB.set(cacheKey, cacheValue).catch(function (e) { console.warn('cache playlist', e); });
-    Store.set('plmeta:' + p.id, { updated: Date.now() });
-    if (!silent) toast('Playlist à jour : ' + content.allLive.length + ' chaînes, ' + content.allMovies.length + ' films, ' + content.allSeries.length + ' séries');
-    App.setContent(content, p);
-  };
-  var viaM3u = function () {
-    var lastUpdate = 0;
-    return fetchText(p.url, function (bytes) {
-      if (Date.now() - lastUpdate < 400) return;
-      lastUpdate = Date.now();
-      progress('Téléchargement… ' + formatSize(bytes));
-    }).then(function (text) {
-      if (token !== App.loadToken) return;
-      progress('Analyse de la playlist…');
-      return nextFrame().then(function () {
-        var content = M3U.parse(text);
-        if (content.isEmpty) {
-          throw new Error(text.slice(0, 200).indexOf('#EXTM3U') >= 0 ? 'La playlist est vide' :
-            'Ce n\'est pas une playlist M3U (vérifie l\'adresse et l\'abonnement)');
-        }
-        done(content, 'pl:' + p.id, text);
-      });
-    });
-  };
-  var acc = Xtream.fromPlaylist(p);
-  var job;
-  if (acc) {
-    // Compte Xtream (saisi, ou déduit d'un lien get.php) : l'API, puis le M3U en secours.
-    job = Xtream.download(acc, progress).then(function (raw) {
-      if (token !== App.loadToken) return;
-      progress('Préparation…');
-      return nextFrame().then(function () { done(Xtream.build(raw), 'xt:' + p.id, raw); });
-    }).catch(function (e) {
-      if (acc.explicit || !p.url) throw e;
-      return viaM3u().catch(function () { throw e; });
-    });
-  } else {
-    job = viaM3u();
-  }
-  return job.catch(function (e) {
-    if (token !== App.loadToken) return;
-    App.load = { loading: false, progress: null, error: e.message || 'Téléchargement impossible' };
-    if (hadContent && !silent) toast(App.load.error);
-    App.renderHome();
-    // Playlist inutilisable : on propose le flux suivant (s'il y en a un).
-    if (!App.content && App.offerFailover) App.offerFailover(App.load.error);
-  });
+App.epgUrl = function (p) {
+  return (p.epgUrl && p.epgUrl.trim()) || (App.catalog && App.catalog.index && App.catalog.index.headerEpg) || EPG.xtreamUrl(p.url);
 };
 
-App.epgUrl = function (p) {
-  return (p.epgUrl && p.epgUrl.trim()) || (App.content && App.content.headerEpg) || EPG.xtreamUrl(p.url);
+App.epgGuide = function (pid, meta) {
+  return new EPG.Guide(meta, function (b) { return DB.get('epg:' + pid + ':b' + b); }, function () {
+    clearTimeout(App.epgTimer);
+    App.epgTimer = setTimeout(App.refreshVisible, 120);
+  });
 };
 
 App.loadEpg = function (p, force) {
   var url = App.epgUrl(p);
+  var cat = App.catalog;
+  App.epgDeferred = null;
   App.epgState = { loading: false, error: null, url: url };
-  if (!url || !App.content) { App.guide = new EPG.Guide({}); return Promise.resolve(); }
-  var token = App.loadToken;
-  var content = App.content;
-  return DB.get('epg:' + p.id).then(function (cached) {
-    if (token !== App.loadToken) return;
-    var valid = cached && cached.url === url;
-    if (valid && !force) {
-      App.guide = new EPG.Guide(cached.data);
-      App.refreshVisible();
-    }
-    if (!force && valid && Date.now() - cached.updated < EPG_MAX_AGE) return;
-    App.epgState.loading = true;
-    App.renderStatus();
-    var done = function (data) {
-      if (token !== App.loadToken) return;
-      App.guide = new EPG.Guide(data);
+  if (!url || !cat) { App.guide = new EPG.Guide(null); return Promise.resolve(); }
+  return DB.get('epg:' + p.id + ':meta').then(function (meta) {
+    if (App.catalog !== cat) return;
+    var valid = meta && meta.v === 2 && meta.url === url;
+    if (valid) { App.guide = App.epgGuide(p.id, meta); App.refreshVisible(); }
+    if (!force && valid && Date.now() - meta.updated < EPG_MAX_AGE) return;
+    // Compte Xtream : on attend que la liste des chaînes soit en cache pour ne garder que leurs
+    // programmes (le guide complet d'un fournisseur est énorme). En attendant, le programme
+    // est demandé chaîne par chaîne à l'API.
+    if (!force && cat.kind === 'xtream' && !cat.fullyCached(['live'])) { App.epgDeferred = p; return; }
+    return App.downloadEpg(p, url, cat);
+  });
+};
+
+/** Identifiants et noms des chaînes de la playlist (filtre du guide), si elles sont en cache. */
+App.epgFilter = function (cat) {
+  if (!cat.fullyCached(['live'])) return Promise.resolve(null);
+  var set = new Set(), xt = cat.kind === 'xtream';
+  return cat.scan(['live'], function (t, id, r) {
+    var tid = xt ? r[4] : r[3];
+    if (tid) set.add(String(tid).toLowerCase());
+    var k = EPG.normalize(r[0]);
+    if (k) set.add(k);
+    if (!xt && r[7]) { k = EPG.normalize(r[7]); if (k) set.add(k); }
+  }).then(function () { return set.size ? set : null; });
+};
+
+App.downloadEpg = function (p, url, cat) {
+  App.epgState.loading = true;
+  App.renderStatus();
+  return App.epgFilter(cat).then(function (filter) {
+    if (App.catalog !== cat) return null;
+    if (typeof TextDecoderStream !== 'undefined' && typeof ReadableStream !== 'undefined') return EPG.download(url, filter);
+    return fetchText(url).then(function (text) { var parser = new EPG.Parser(filter); parser.feed(text); return parser.finish(); });
+  }).then(function (result) {
+    if (!result || App.catalog !== cat) return;
+    var parts = EPG.split(result);
+    result = null;
+    parts.meta.url = url;
+    parts.meta.updated = Date.now();
+    var writes = parts.buckets.map(function (b, i) { return ['epg:' + p.id + ':b' + i, b]; });
+    writes.push(['epg:' + p.id + ':meta', parts.meta]);
+    return DB.setMany(writes, 'epg:' + p.id + ':').then(function () {
+      if (App.catalog !== cat) return;
+      App.guide = App.epgGuide(p.id, parts.meta);
       App.epgState = { loading: false, error: null, url: url };
-      DB.set('epg:' + p.id, { url: url, updated: Date.now(), data: data }).catch(function () { });
       Store.set('epgmeta:' + p.id, { updated: Date.now() });
       App.refreshVisible();
       App.renderStatus();
-    };
-    var promise = (typeof TextDecoderStream !== 'undefined' && typeof ReadableStream !== 'undefined')
-      ? EPG.download(url, content)
-      : fetchText(url).then(function (text) { var parser = new EPG.Parser(content); parser.feed(text); return parser.finish(); });
-    return promise.then(done).catch(function (e) {
-      App.epgState = { loading: false, error: (e && e.message) || 'Guide TV indisponible', url: url };
-      App.refreshVisible();
-      App.renderStatus();
     });
+  }).catch(function (e) {
+    if (App.catalog !== cat) return;
+    App.epgState = { loading: false, error: (e && e.message) || 'Guide TV indisponible', url: url };
+    App.refreshVisible();
+    App.renderStatus();
   });
 };
+
+App.isXtream = function () { return !!(App.catalog && App.catalog.kind === 'xtream'); };
 
 /** Programmes d'une chaîne : guide XMLTV, sinon (compte Xtream) guide court demandé à l'API. */
 App.programmes = function (ch, fetchIfMissing) {
   var list = App.guide.list(ch);
-  if (list.length || !ch || !ch.xtId || !App.content || !App.content.xtream) return list;
+  if (list.length || !ch || !ch.xtId || !App.isXtream() || App.guide.loading(ch)) return list;
   var entry = App.shortEpg[ch.url];
   var fresh = entry && Date.now() - entry.time < 15 * 60000;
   if (fetchIfMissing && !fresh && !(entry && entry.pending)) {
-    var content = App.content;
+    var cat = App.catalog;
     App.shortEpg[ch.url] = { time: entry ? entry.time : 0, list: entry ? entry.list : [], pending: true };
-    Xtream.shortEpg(content, ch).then(function (l) {
-      if (App.content !== content) return;
+    Xtream.shortEpg(cat.acc, ch).then(function (l) {
+      if (App.catalog !== cat) return;
       App.shortEpg[ch.url] = { time: Date.now(), list: l };
       clearTimeout(App.shortEpgTimer);
       App.shortEpgTimer = setTimeout(App.refreshVisible, 150);
@@ -492,11 +365,41 @@ App.maybeResume = function () {
   App.autoResumeDone = true;
   var s = App.settings;
   if (!s.resumeLast || !s.lastChannel || App.screens.length > 1) return;
-  var ch = App.lookup(s.lastChannel);
-  if (!ch || ch.type !== 'live') return;
-  var cat = App.content.live.filter(function (c) { return c.name === ch.group; })[0];
-  var list = cat ? cat.items : [ch];
-  App.play(list, Math.max(0, list.indexOf(ch)));
+  App.playSnap(s.lastChannel, null);
+};
+
+/** Lance un instantané (dernière chaîne, chaîne d'avant une bascule) avec sa catégorie pour zapper. */
+App.playSnap = function (snap, notFoundMsg) {
+  var cat = App.catalog;
+  return App.resolveSnaps([snap], { network: true }).then(function (r) {
+    var ch = r[0];
+    if (App.catalog !== cat) return;
+    if (!ch) { if (notFoundMsg) toast(notFoundMsg); return; }
+    if (ch.type !== 'live' || ch.catId == null) { App.play([ch], 0); return; }
+    return cat.items('live', ch.catId).catch(function () { return []; }).then(function (list) {
+      if (App.catalog !== cat) return;
+      var i = -1;
+      for (var k = 0; k < list.length && i < 0; k++) if (list[k].url === ch.url) i = k;
+      if (i < 0) { list = [ch]; i = 0; }
+      App.play(list, i);
+    });
+  });
+};
+
+/** Chaîne de numéro n (saisie au clavier de la télécommande), avec sa catégorie. */
+App.findByNumber = function (n) {
+  var cat = App.catalog;
+  if (!cat) return Promise.resolve(null);
+  var hit = null, xt = cat.kind === 'xtream';
+  return cat.scan(['live'], function (t, id, r) {
+    if ((xt ? r[3] : r[4]) === n) { hit = id; return false; }
+  }).then(function () {
+    if (hit == null || App.catalog !== cat) return null;
+    return cat.items('live', hit).then(function (list) {
+      for (var i = 0; i < list.length; i++) if (list[i].number === n) return { list: list, index: i };
+      return null;
+    });
+  });
 };
 
 /* ================================================================== Mises à jour : voir ota.js */
@@ -615,11 +518,11 @@ App.renderNav = function () {
 App.renderStatus = function () {
   if (!App.home) return;
   var parts = [];
-  if (App.load.loading && App.content) parts.push(App.load.progress || 'Mise à jour…');
+  if (App.load.loading && App.catalog) parts.push(App.load.progress || 'Mise à jour…');
   if (App.epgState.loading) parts.push('Guide TV…');
   App.home.el.querySelector('.status').textContent = parts.join(' · ');
   var msg = App.home.el.querySelector('.main .message p');
-  if (msg && App.load.loading && !App.content) msg.textContent = App.load.progress || '';
+  if (msg && App.load.loading && !App.catalog) msg.textContent = App.load.progress || '';
 };
 
 /** Rubrique affichée dans la partie droite. */
@@ -632,12 +535,13 @@ App.enterSection = function () {
   var home = App.home;
   var sec = App.sections[App.currentSectionKey()];
   if (sec && sec.entry && App.focusZone(home, sec.entry)) return;
+  if (sec && sec.zones && sec.zones.cats) App.focusZone(home, 'cats'); // catégorie en cours de chargement
 };
 
 App.currentSectionKey = function () {
   if (App.section === 'settings') return 'settings';
   if (!App.activePlaylist()) return 'welcome';
-  if (!App.content) return App.load.loading ? 'loading' : 'error';
+  if (!App.catalog) return App.load.loading ? 'loading' : 'error';
   return App.section;
 };
 
@@ -649,6 +553,14 @@ App.invalidate = function (only) {
     if (s.el) s.el.remove();
     delete App.sections[k];
   });
+};
+
+/** Reconstruit des rubriques ; celle affichée est redessinée tout de suite. */
+App.rebuild = function (keys) {
+  var visible = keys.indexOf(App.currentSectionKey()) >= 0 && App.top() === App.home;
+  App.invalidate(keys);
+  if (visible) App.renderHome();
+  App.refreshVisible();
 };
 
 App.renderHome = function () {
@@ -732,7 +644,8 @@ function channelRow(c, now) {
 }
 
 function categoryRow(c) {
-  return '<div class="cat"><span>' + esc(c.label) + '</span>' + chips(c.items.length) + '</div>';
+  var n = c.countOf ? c.countOf() : c.count;
+  return '<div class="cat"><span>' + esc(c.label) + '</span>' + (n != null ? chips(n) : '') + '</div>';
 }
 
 function posterCell(title, image, fav, progress, caption) {
@@ -743,22 +656,106 @@ function posterCell(title, image, fav, progress, caption) {
 }
 
 function seasonsLabel(s) {
-  if (s.lazy && !s.lazy.loaded) return 'Série';
+  if (s.stub || (s.lazy && !s.lazy.loaded)) return 'Série';
   var n = s.episodes.length;
   return (s.seasons.length > 1 ? s.seasons.length + ' saisons · ' : '') + n + ' épisode' + (n > 1 ? 's' : '');
 }
 
-function liveCategories() {
-  var c = App.content, s = App.settings;
-  var out = [];
-  var favs = c.allLive.filter(function (ch) { return App.isFav(ch); });
-  if (favs.length) out.push({ key: 'fav', label: '★ Favoris', items: favs });
-  var rec = s.recents.map(function (k) { return App.lookup(k); }).filter(function (ch) { return ch && ch.type === 'live'; });
-  if (rec.length) out.push({ key: 'recent', label: 'Récentes', items: rec });
-  out.push({ key: 'all', label: 'Toutes les chaînes', items: c.allLive });
-  c.live.forEach(function (g) { out.push({ key: 'g:' + g.name, label: g.name, items: g.items }); });
-  return out;
+/*
+ * Catégories affichées à gauche des rubriques : { key, label, count | countOf(), peek(), load() }.
+ * peek() renvoie les éléments s'ils sont déjà en mémoire, load() une promesse.
+ */
+/** Favoris / récentes : recalculés à chaque affichage (ils changent sans recharger la rubrique). */
+function dynamicCat(key, label, fn) {
+  return { key: key, label: label, dynamic: true, countOf: function () { return fn().length; }, peek: fn, load: function () { return Promise.resolve(fn()); } };
 }
+
+function itemsSignature(items) {
+  return items.map(function (x) { return (x.stub ? '~' : '') + mediaKey(x); }).join('|');
+}
+
+/** Rafraîchit la catégorie affichée si c'est une liste de favoris qui a changé. */
+function refreshDynamic(desc, view) {
+  if (desc && desc.dynamic && itemsSignature(desc.peek()) !== itemsSignature(view.items)) view.show(desc);
+}
+
+function typeCats(type) {
+  var cat = App.catalog;
+  return cat.categories(type).map(function (c) {
+    return {
+      key: 'g:' + c.id, label: c.name,
+      countOf: function () { return cat.count(type, c.id); },
+      peek: function () { return cat.peek(type, c.id); },
+      load: function () { return cat.items(type, c.id); },
+    };
+  });
+}
+
+/** « Toutes les chaînes / tous les films » : seulement pour les petits catalogues. */
+function allCat(type, label) {
+  var cat = App.catalog, t = cat.total(type);
+  if (!t.complete || t.count > SMALL_CATALOG || t.categories < 2) return null;
+  var ids = cat.categories(type).map(function (c) { return c.id; }), items = null;
+  return {
+    key: 'all', label: label, count: t.count,
+    peek: function () { return items; },
+    load: function () {
+      return Promise.all(ids.map(function (id) { return cat.items(type, id); })).then(function (lists) {
+        items = [].concat.apply([], lists);
+        return items;
+      });
+    },
+  };
+}
+
+function liveCategories() {
+  var out = [];
+  if (App.favItems('live').length) out.push(dynamicCat('fav', '★ Favoris', function () { return App.favItems('live'); }));
+  if (App.settings.recents.length) out.push(dynamicCat('recent', 'Récentes', App.recentItems));
+  var all = allCat('live', 'Toutes les chaînes');
+  if (all) out.push(all);
+  return out.concat(typeCats('live'));
+}
+
+/**
+ * Affiche une catégorie dans une liste ou une grille : tout de suite si elle est en mémoire,
+ * sinon « Chargement… » puis le contenu (cache de la TV ou serveur). Le chargement attend un
+ * court instant, pour ne pas charger chaque catégorie survolée en descendant la liste.
+ */
+function CategoryView(zone, emptyText, onItems) {
+  this.zone = zone;
+  this.emptyText = emptyText;
+  this.onItems = onItems;
+  this.token = 0;
+  this.timer = null;
+  this.items = [];
+}
+CategoryView.prototype.show = function (desc) {
+  var self = this, tok = ++this.token;
+  clearTimeout(this.timer);
+  var items = desc.peek();
+  if (items) { this.set(items); return; }
+  this.items = [];
+  this.zone.o.empty = 'Chargement…';
+  this.zone.setItems([], 0);
+  this.onItems(null);
+  this.timer = setTimeout(function () {
+    desc.load().then(function (list) {
+      if (tok === self.token) self.set(list);
+    }).catch(function (e) {
+      if (tok !== self.token) return;
+      self.zone.o.empty = 'Impossible de charger cette catégorie : ' + esc((e && e.message) || 'erreur');
+      self.zone.setItems([], 0);
+      self.onItems([], e);
+    });
+  }, 180);
+};
+CategoryView.prototype.set = function (items) {
+  this.items = items;
+  this.zone.o.empty = this.emptyText;
+  this.zone.setItems(items, 0);
+  this.onItems(items);
+};
 
 function infoPanel(ch, now) {
   if (!ch) return '';
@@ -767,8 +764,8 @@ function infoPanel(ch, now) {
   var up = App.progUpcoming(ch, 5, now, true);
   if (!up.length) {
     var why = App.epgState.loading ? 'Chargement du guide TV…' :
-      (App.content && App.content.xtream && ch.xtId && App.shortEpg[ch.url] && App.shortEpg[ch.url].pending) ? 'Chargement du programme…' :
-      App.epgState.error && !(App.content && App.content.xtream) ? App.epgState.error :
+      App.guide.loading(ch) || (App.isXtream() && ch.xtId && App.shortEpg[ch.url] && App.shortEpg[ch.url].pending) ? 'Chargement du programme…' :
+      App.epgState.error && !App.isXtream() ? App.epgState.error :
       !App.epgState.url ? 'Aucun guide TV pour cette playlist' : 'Pas de guide TV pour cette chaîne';
     return html + '<p class="faint">' + esc(why) + '</p>';
   }
@@ -798,17 +795,20 @@ function posterSection(cfg) {
   var grid = new GridZone(el.querySelector('.grid'), {
     cellWidth: 226, cellHeight: 400,
     render: cfg.renderCell,
-    onEnter: cfg.onEnter,
-    onLong: cfg.onLong,
+    onEnter: function (it) { App.open([it], 0); },
+    onLong: function (it) { App.toggleFav(it); },
     empty: 'Rien ici pour l\'instant',
+  });
+  var view = new CategoryView(grid, 'Rien ici pour l\'instant', function (items, err) {
+    el.querySelector('.head p').textContent = items === null ? 'Chargement…' : err ? '' :
+      items.length + ' ' + (items.length > 1 ? cfg.unit : cfg.unit1) + ' · OK : ouvrir · OK maintenu : favori';
   });
   function show(i) {
     selected = i;
     var c = cats[i];
     App[cfg.memoryKey] = c.key;
     el.querySelector('.head h1').textContent = c.label;
-    el.querySelector('.head p').textContent = c.items.length + ' ' + cfg.unit + ' · OK : ouvrir · OK maintenu : favori';
-    grid.setItems(c.items, 0);
+    view.show(c);
   }
   var catZone = new ListZone(el.querySelector('.cats'), {
     rowHeight: 60,
@@ -824,7 +824,7 @@ function posterSection(cfg) {
     zones: { cats: catZone, grid: grid },
     neighbors: { cats: { left: 'nav', right: 'grid' }, grid: { left: 'cats' } },
     entry: 'grid',
-    refresh: function () { grid.refresh(); },
+    refresh: function () { refreshDynamic(cats[selected], view); grid.refresh(); catZone.refresh(); },
     onShow: function () { setTimeout(function () { grid.refresh(); catZone.refresh(); }, 0); },
   };
 }
@@ -849,33 +849,36 @@ var Sections = {
   },
 
   live: function () {
-    var c = App.content;
-    if (!c.allLive.length) return messageSection('Aucune chaîne', 'Cette playlist ne contient que des films ou des séries.');
+    var catalog = App.catalog;
+    if (catalog.isEmpty('live')) return messageSection('Aucune chaîne', 'Cette playlist ne contient que des films ou des séries.');
     var el = document.createElement('div');
     el.className = 'section live';
     el.innerHTML = '<div class="col-cats"><div class="list cats"></div></div>' +
       '<div class="col-main"><div class="head"><h1></h1><p></p></div><div class="list chans"></div></div>' +
       '<div class="col-info"></div>';
     var cats = liveCategories();
-    var selected = Math.max(0, cats.map(function (x) { return x.key; }).indexOf(App.liveCat || 'all'));
+    var selected = Math.max(0, cats.map(function (x) { return x.key; }).indexOf(App.liveCat));
     var info = el.querySelector('.col-info');
     var now = Date.now();
     var chans = new ListZone(el.querySelector('.chans'), {
       rowHeight: 92,
       render: function (ch) { return channelRow(ch, now); },
       onFocus: function (ch) { info.innerHTML = infoPanel(ch, now); },
-      onEnter: function (ch, i) { App.liveCat = cats[selected].key; App.play(cats[selected].items, i); },
+      onEnter: function (ch, i) { App.liveCat = cats[selected].key; App.open(view.items, i); },
       onLong: function (ch) { App.toggleFav(ch); },
       empty: 'Aucune chaîne',
+    });
+    var view = new CategoryView(chans, 'Aucune chaîne', function (items, err) {
+      el.querySelector('.head p').textContent = items === null ? 'Chargement…' : err ? '' :
+        items.length + ' chaîne' + (items.length > 1 ? 's' : '') + ' · OK : regarder · OK maintenu : favori';
+      info.innerHTML = items && items.length ? infoPanel(items[0], now) : '';
     });
     function show(i) {
       selected = i;
       var cat = cats[i];
       App.liveCat = cat.key;
       el.querySelector('.head h1').textContent = cat.label;
-      el.querySelector('.head p').textContent = cat.items.length + ' chaînes · OK : regarder · OK maintenu : favori';
-      chans.setItems(cat.items, 0);
-      info.innerHTML = infoPanel(cat.items[0], now);
+      view.show(cat);
     }
     var catZone = new ListZone(el.querySelector('.cats'), {
       rowHeight: 60,
@@ -893,63 +896,56 @@ var Sections = {
       entry: 'chans',
       refresh: function () {
         now = Date.now();
+        refreshDynamic(cats[selected], view);
         chans.refresh();
-        info.innerHTML = infoPanel(chans.current(), now);
+        catZone.refresh();
+        if (view.items.length) info.innerHTML = infoPanel(chans.current(), now);
       },
       onShow: function () { setTimeout(function () { chans.refresh(); catZone.refresh(); }, 0); },
     };
   },
 
   movies: function () {
-    var c = App.content;
-    if (!c.allMovies.length) return messageSection('Aucun film', 'Cette playlist ne contient pas de films (VOD).');
+    if (App.catalog.isEmpty('movie')) return messageSection('Aucun film', 'Cette playlist ne contient pas de films (VOD).');
     return posterSection({
       memoryKey: 'movieCat',
-      unit: 'films',
+      unit: 'films', unit1: 'film',
       categories: function () {
         var out = [];
-        var favs = c.allMovies.filter(function (m) { return App.isFav(m); });
-        if (favs.length) out.push({ key: 'fav', label: '★ Favoris', items: favs });
-        out.push({ key: 'all', label: 'Tous les films', items: c.allMovies });
-        c.movies.forEach(function (g) { out.push({ key: 'g:' + g.name, label: g.name, items: g.items }); });
-        return out;
+        if (App.favItems('movie').length) out.push(dynamicCat('fav', '★ Favoris', function () { return App.favItems('movie'); }));
+        var all = allCat('movie', 'Tous les films');
+        if (all) out.push(all);
+        return out.concat(typeCats('movie'));
       },
       renderCell: function (m) { return posterCell(m.name, m.logo, App.isFav(m), App.positions.progress(m)); },
-      onEnter: function (m) { App.play([m], 0); },
-      onLong: function (m) { App.toggleFav(m); },
     });
   },
 
   series: function () {
-    var c = App.content;
-    if (!c.allSeries.length) return messageSection('Aucune série', 'Cette playlist ne contient pas de séries.');
+    if (App.catalog.isEmpty('series')) return messageSection('Aucune série', 'Cette playlist ne contient pas de séries.');
     return posterSection({
       memoryKey: 'seriesCat',
-      unit: 'séries',
+      unit: 'séries', unit1: 'série',
       categories: function () {
         var out = [];
-        var favs = c.allSeries.filter(function (s) { return App.isFav(s); });
-        if (favs.length) out.push({ key: 'fav', label: '★ Favoris', items: favs });
-        out.push({ key: 'all', label: 'Toutes les séries', items: c.allSeries });
-        c.series.forEach(function (g) { out.push({ key: 'g:' + g.name, label: g.name, items: g.items }); });
-        return out;
+        if (App.favItems('series').length) out.push(dynamicCat('fav', '★ Favoris', function () { return App.favItems('series'); }));
+        var all = allCat('series', 'Toutes les séries');
+        if (all) out.push(all);
+        return out.concat(typeCats('series'));
       },
       renderCell: function (s) { return posterCell(s.name, s.poster, App.isFav(s), 0, seasonsLabel(s)); },
-      onEnter: function (s) { App.push(new SeriesScreen(s)); },
-      onLong: function (s) { App.toggleFav(s); },
     });
   },
 
   favorites: function () {
-    var c = App.content;
     var el = document.createElement('div');
     el.className = 'section single';
     el.innerHTML = '<div class="head"><h1>Favoris</h1><p>OK maintenu : retirer des favoris</p></div><div class="list favs"></div>';
     var now = Date.now();
     function items() {
-      var live = c.allLive.filter(function (x) { return App.isFav(x); });
-      var movies = c.allMovies.filter(function (x) { return App.isFav(x); });
-      var shows = c.allSeries.filter(function (x) { return App.isFav(x); });
+      var live = App.favItems('live');
+      var movies = App.favItems('movie');
+      var shows = App.favItems('series');
       var out = [];
       if (live.length) out.push({ header: 'Chaînes' });
       live.forEach(function (x, i) { out.push({ kind: 'live', ch: x, list: live, i: i }); });
@@ -966,13 +962,13 @@ var Sections = {
       render: function (it) {
         if (it.header) return '<div class="section-title">' + esc(it.header) + '</div>';
         if (it.kind === 'live') return channelRow(it.ch, now);
-        if (it.kind === 'movie') return mediaRow(it.ch.name, it.ch.logo, 'Film · ' + it.ch.group);
+        if (it.kind === 'movie') return mediaRow(it.ch.name, it.ch.logo, 'Film' + (it.ch.group ? ' · ' + it.ch.group : ''));
         return mediaRow(it.s.name, it.s.poster, 'Série · ' + seasonsLabel(it.s));
       },
       onEnter: function (it) {
-        if (it.kind === 'live') App.play(it.list, it.i);
-        else if (it.kind === 'movie') App.play([it.ch], 0);
-        else if (it.kind === 'series') App.push(new SeriesScreen(it.s));
+        if (it.kind === 'live') App.open(it.list, it.i);
+        else if (it.kind === 'movie') App.open([it.ch], 0);
+        else if (it.kind === 'series') App.open([it.s], 0);
       },
       onLong: function (it) {
         if (it.kind === 'series') App.toggleFav(it.s);
@@ -993,8 +989,11 @@ var Sections = {
     var el = document.createElement('div');
     el.className = 'section single';
     el.innerHTML = '<div class="head"><h1>Rechercher</h1><p>Chaînes, films et séries</p></div><div class="list results"></div>';
+    var head = el.querySelector('.head p');
     var query = App.searchQuery || '';
     var now = Date.now();
+    var token = 0;
+    var LIMIT = 150;
     var zone = new ListZone(el.querySelector('.results'), {
       rowHeight: 92,
       skip: function (it) { return !!it.header; },
@@ -1003,39 +1002,73 @@ var Sections = {
         if (it.header) return '<div class="section-title">' + esc(it.header) + '</div>';
         if (it.kind === 'live') return channelRow(it.ch, now);
         if (it.kind === 'movie') return mediaRow(it.ch.name, it.ch.logo, 'Film · ' + it.ch.group);
-        return mediaRow(it.s.name, it.s.poster, 'Série · ' + seasonsLabel(it.s));
+        return mediaRow(it.s.name, it.s.poster, 'Série · ' + it.s.group);
       },
       onEnter: function (it) {
         if (it.field) {
           Modal.prompt('Rechercher', query, function (v) { query = App.searchQuery = v; run(); });
-        } else if (it.kind === 'live') App.play(it.list, it.i);
-        else if (it.kind === 'movie') App.play([it.ch], 0);
-        else if (it.kind === 'series') App.push(new SeriesScreen(it.s));
+        } else if (it.kind === 'live') App.open(it.list, it.i);
+        else if (it.kind === 'movie') App.open([it.ch], 0);
+        else if (it.kind === 'series') App.open([it.s], 0);
       },
       onLong: function (it) {
         if (it.kind === 'series') App.toggleFav(it.s);
         else if (it.ch) App.toggleFav(it.ch);
       },
     });
+    /*
+     * La recherche parcourt les catégories une par une dans le cache de la TV (et demande au
+     * serveur celles qui n'y sont pas encore) : seules les correspondances restent en mémoire.
+     */
     function run() {
-      var out = [{ field: true }];
+      var tok = ++token;
       var q = query.trim().toLowerCase();
-      if (q.length >= 2) {
-        var c = App.content;
-        var match = function (n) { return n.toLowerCase().indexOf(q) >= 0; };
-        var rank = function (a, b) { return (a.name.toLowerCase().indexOf(q) === 0 ? 0 : 1) - (b.name.toLowerCase().indexOf(q) === 0 ? 0 : 1); };
-        var live = c.allLive.filter(function (x) { return match(x.name); }).sort(rank).slice(0, 150);
-        var movies = c.allMovies.filter(function (x) { return match(x.name); }).sort(rank).slice(0, 150);
-        var shows = c.allSeries.filter(function (x) { return match(x.name); }).sort(rank).slice(0, 150);
-        if (!live.length && !movies.length && !shows.length) out.push({ header: 'Aucun résultat pour « ' + query + ' »' });
+      var cat = App.catalog;
+      if (q.length < 2 || !cat) {
+        head.textContent = 'Chaînes, films et séries';
+        zone.setItems([{ field: true }], 0);
+        return;
+      }
+      var res = {};
+      CATALOG_TYPES.forEach(function (t) { res[t] = { pre: [], other: [] }; });
+      function render(done) {
+        var out = [{ field: true }], built = {}, any = false;
+        CATALOG_TYPES.forEach(function (t) {
+          var hits = res[t].pre.concat(res[t].other).slice(0, LIMIT);
+          built[t] = hits.map(function (h) { return cat.build(t, h[1], [h[0]])[0]; });
+          if (hits.length) any = true;
+        });
+        if (!any) out.push({ header: done ? 'Aucun résultat pour « ' + query + ' »' : 'Recherche…' });
+        var live = built.live;
         if (live.length) out.push({ header: 'Chaînes (' + live.length + ')' });
         live.forEach(function (x, i) { out.push({ kind: 'live', ch: x, list: live, i: i }); });
-        if (movies.length) out.push({ header: 'Films (' + movies.length + ')' });
-        movies.forEach(function (x) { out.push({ kind: 'movie', ch: x }); });
-        if (shows.length) out.push({ header: 'Séries (' + shows.length + ')' });
-        shows.forEach(function (x) { out.push({ kind: 'series', s: x }); });
+        if (built.movie.length) out.push({ header: 'Films (' + built.movie.length + ')' });
+        built.movie.forEach(function (x) { out.push({ kind: 'movie', ch: x }); });
+        if (built.series.length) out.push({ header: 'Séries (' + built.series.length + ')' });
+        built.series.forEach(function (x) { out.push({ kind: 'series', s: x }); });
+        zone.setItems(out, Math.min(zone.index || 0, out.length - 1));
       }
-      zone.setItems(out, 0);
+      head.textContent = 'Recherche…';
+      render(false);
+      var lastRender = Date.now();
+      cat.scan(CATALOG_TYPES, function (t, catId, row) {
+        var p = String(row[0]).toLowerCase().indexOf(q);
+        if (p < 0) return;
+        var bucket = p === 0 ? res[t].pre : res[t].other;
+        if (bucket.length < LIMIT) bucket.push([row, catId]);
+      }, {
+        network: true,
+        cancelled: function () { return tok !== token || App.catalog !== cat; },
+        onProgress: function (d, total) {
+          if (tok !== token) return;
+          head.textContent = 'Recherche… ' + d + '/' + total + ' catégories';
+          if (Date.now() - lastRender > 1000) { lastRender = Date.now(); render(false); }
+        },
+      }).then(function () {
+        if (tok !== token) return;
+        head.textContent = 'Chaînes, films et séries';
+        render(true);
+      });
     }
     run();
     return {
@@ -1044,6 +1077,7 @@ var Sections = {
       neighbors: { results: { left: 'nav' } },
       entry: 'results',
       refresh: function () { now = Date.now(); zone.refresh(); },
+      destroy: function () { token++; },
     };
   },
 
@@ -1064,7 +1098,7 @@ var Sections = {
       onLong: function (it) { if (it.long) it.long(); },
     });
     function entries() {
-      var s = App.settings, p = App.activePlaylist(), c = App.content;
+      var s = App.settings, p = App.activePlaylist(), c = App.catalog && App.catalog.index ? App.catalog : null;
       var out = [{ header: 'Playlists' }];
       s.playlists.forEach(function (pl) {
         var active = p && pl.id === p.id;
@@ -1084,15 +1118,14 @@ var Sections = {
       out.push({ title: 'Ajouter une playlist', sub: 'Compte Xtream (serveur, identifiant, mot de passe) ou lien M3U', value: '›', action: function () { App.push(new EditorScreen(null)); } });
       if (p) {
         out.push({ header: 'Contenu' });
-        var meta = Store.get('plmeta:' + p.id, {});
         out.push({
           title: App.load.loading ? (App.load.progress || 'Mise à jour…') : 'Actualiser la playlist',
-          sub: 'Mise à jour ' + ago(meta.updated) + (c ? ' · ' + c.allLive.length + ' chaînes · ' + c.allMovies.length + ' films · ' + c.allSeries.length + ' séries' : '') +
+          sub: (c ? 'Mise à jour ' + ago(c.index.updated) + ' · ' + App.countsLabel() : 'Pas encore chargée') +
             (App.load.error ? ' · ⚠ ' + App.load.error : ''),
           action: App.refreshPlaylist,
         });
-        if (c && c.account) {
-          var a = c.account;
+        if (c && c.index.account) {
+          var a = c.index.account;
           out.push({
             title: 'Abonnement Xtream',
             sub: (a.expires ? 'Expire le ' + new Date(a.expires).toLocaleDateString('fr-FR') : 'Sans date d\'expiration') +
@@ -1102,9 +1135,10 @@ var Sections = {
         var em = Store.get('epgmeta:' + p.id, {});
         out.push({
           title: App.epgState.loading ? 'Guide TV : chargement…' : 'Actualiser le guide TV',
-          sub: !App.epgState.url ? 'Aucun guide trouvé : ajoute une adresse XMLTV dans la playlist' :
-            App.epgState.error ? (c && c.xtream ? 'Guide complet indisponible : programme demandé chaîne par chaîne' : '⚠ ' + App.epgState.error) : 'Mis à jour ' + ago(em.updated) + ' · ' + App.guide.count + ' chaînes avec programme',
-          action: function () { if (App.content) App.loadEpg(p, true); zone.refresh(); },
+          sub: App.epgDeferred ? 'En attente de la liste des chaînes (programme demandé chaîne par chaîne en attendant)' :
+            !App.epgState.url ? 'Aucun guide trouvé : ajoute une adresse XMLTV dans la playlist' :
+            App.epgState.error ? (App.isXtream() ? 'Guide complet indisponible : programme demandé chaîne par chaîne' : '⚠ ' + App.epgState.error) : 'Mis à jour ' + ago(em.updated) + ' · ' + App.guide.count + ' chaînes avec programme',
+          action: function () { if (App.catalog) App.loadEpg(p, true); zone.refresh(); },
         });
       }
       out.push({ header: 'Lecture' });
@@ -1213,7 +1247,7 @@ App.deletePlaylist = function (id) {
   s.playlists = s.playlists.filter(function (p) { return p.id !== id; });
   if (s.activeId === id) s.activeId = s.playlists.length ? s.playlists[0].id : null;
   App.save();
-  DB.del('pl:' + id); DB.del('epg:' + id);
+  App.dropCaches(id);
   App.loadActive();
 };
 
@@ -1232,8 +1266,8 @@ App.savePlaylist = function (id, data) {
   };
   if (existing) {
     var changed = ['kind', 'url', 'host', 'username', 'password'].some(function (k) { return (existing[k] || '') !== p[k]; });
-    if (changed) { DB.del('pl:' + p.id); DB.del('xt:' + p.id); Store.set('plmeta:' + p.id, {}); }
-    if ((existing.epgUrl || '') !== p.epgUrl || changed) DB.del('epg:' + p.id);
+    if (changed) App.dropCaches(p.id);
+    else if ((existing.epgUrl || '') !== p.epgUrl) DB.delPrefix('epg:' + p.id + ':');
     s.playlists = s.playlists.map(function (x) { return x.id === p.id ? p : x; });
   } else {
     s.playlists.push(p);
@@ -1367,7 +1401,7 @@ function SeriesScreen(series) {
   init();
   if (series.lazy && !series.lazy.loaded) {
     list.setItems([]);
-    Xtream.loadEpisodes(App.content, series).then(function () {
+    Xtream.loadEpisodes(App.catalog.acc, series).then(function () {
       init();
       if (!series.episodes.length) { list.o.empty = 'Aucun épisode disponible'; list.refresh(); }
       if (App.top() === self) App.focusZone(self, 'eps', true);
@@ -1454,6 +1488,9 @@ App.start = function () {
     App.settings.activeId = 'default';
     App.save();
   }
+  App.migrateSnaps();
+  // Anciens caches (catalogue complet en un seul bloc) : libérés.
+  App.settings.playlists.forEach(function (p) { DB.del('pl:' + p.id); DB.del('xt:' + p.id); DB.del('epg:' + p.id); });
   document.addEventListener('keydown', App.handleKey.down);
   document.addEventListener('keyup', App.handleKey.up);
   App.buildHome();

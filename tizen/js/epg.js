@@ -1,7 +1,8 @@
 /*
  * Guide TV (XMLTV). Le fichier peut peser des dizaines de Mo : on le lit au fil de l'eau
- * (sans construire de DOM), on décompresse le gzip, et on ne garde que les chaînes de la
- * playlist, sur une fenêtre de -3 h à +36 h.
+ * (sans construire de DOM), on décompresse le gzip, et on ne garde que la fenêtre de -1 h à
+ * +12 h. Le résultat est rangé par identifiant de chaîne du guide, découpé en paquets
+ * enregistrés dans le cache de la TV : seuls les paquets des chaînes affichées sont lus.
  */
 'use strict';
 
@@ -51,43 +52,31 @@ var EPG = (function () {
     return m ? decode(m[1]) : null;
   }
 
-  /** Analyseur incrémental : on lui donne le texte morceau par morceau. */
-  function Parser(content, now) {
+  /**
+   * Analyseur incrémental : on lui donne le texte morceau par morceau.
+   * filter (facultatif) : Set des identifiants (en minuscules) et noms normalisés des chaînes
+   * de la playlist ; sans lui, toutes les chaînes du guide sont gardées.
+   */
+  function Parser(filter, now) {
     now = now || Date.now();
-    this.windowStart = now - 3 * HOUR;
-    this.windowEnd = now + 36 * HOUR;
+    this.windowStart = now - HOUR;
+    this.windowEnd = now + 12 * HOUR;
     this.buf = '';
-    this.result = {}; // clé de chaîne (url) → [[début, fin, titre, description], …]
-    this.targets = {}; // id du guide → [clés de chaînes]
-    this.matched = {};
-    this.byTvgId = {};
-    this.byName = {};
-    var self = this;
-    content.allLive.forEach(function (c) {
-      if (c.tvgId) (self.byTvgId[c.tvgId.toLowerCase()] = self.byTvgId[c.tvgId.toLowerCase()] || []).push(c.url);
-      [c.tvgName, c.name].forEach(function (n) {
-        var k = n && normalize(n);
-        if (k) {
-          var list = self.byName[k] = self.byName[k] || [];
-          if (list.indexOf(c.url) < 0) list.push(c.url);
-        }
-      });
-    });
+    this.filter = filter || null;
+    this.progs = {}; // id (minuscules) → [[début, fin, titre, description], …]
+    this.names = {}; // nom normalisé → id
+    this.wanted = {}; // id → true si la chaîne est gardée
   }
 
   Parser.prototype.link = function (id, names) {
-    var set = [];
-    var self = this;
-    (this.byTvgId[id.toLowerCase()] || []).forEach(function (k) { if (set.indexOf(k) < 0) set.push(k); });
+    var lid = id.toLowerCase(), keep = !this.filter || this.filter.has(lid), self = this;
     names.forEach(function (n) {
       var k = normalize(n);
       if (!k) return;
-      (self.byName[k] || []).forEach(function (key) { if (!self.matched[key] && set.indexOf(key) < 0) set.push(key); });
+      if (self.filter && self.filter.has(k)) keep = true;
+      if (!(k in self.names)) self.names[k] = lid;
     });
-    if (set.length) {
-      this.targets[id] = (this.targets[id] || []).concat(set);
-      set.forEach(function (k) { self.matched[k] = true; });
-    }
+    this.wanted[lid] = keep || this.wanted[lid] === true;
   };
 
   Parser.prototype.feed = function (chunk) {
@@ -125,15 +114,14 @@ var EPG = (function () {
         }
       } else {
         var ch = attr(head, 'channel');
-        var keys = ch && this.targets[ch];
-        if (keys) {
+        var lid = ch && ch.toLowerCase();
+        if (lid && (this.wanted[lid] === true || (!(lid in this.wanted) && (!this.filter || this.filter.has(lid))))) {
           var s = parseTime(attr(head, 'start')), e = parseTime(attr(head, 'stop'));
           if (s != null && e != null && e > this.windowStart && s < this.windowEnd) {
             var body = buf.slice(headEnd, blockEnd);
             var title = firstText(body, 'title') || 'Sans titre';
             var desc = firstText(body, 'desc');
-            var p = [s, e, title, desc ? desc.slice(0, 400) : null];
-            for (var i = 0; i < keys.length; i++) (this.result[keys[i]] = this.result[keys[i]] || []).push(p);
+            (this.progs[lid] = this.progs[lid] || []).push([s, e, title, desc ? desc.slice(0, 220) : null]);
           }
         }
       }
@@ -142,18 +130,21 @@ var EPG = (function () {
     this.buf = buf.slice(pos);
   };
 
+  /** Fin : { names, progs } (seuls les noms des chaînes qui ont des programmes). */
   Parser.prototype.finish = function () {
-    var r = this.result;
-    Object.keys(r).forEach(function (k) { r[k].sort(function (a, b) { return a[0] - b[0]; }); });
-    return r;
+    var progs = this.progs, names = {};
+    Object.keys(progs).forEach(function (k) { progs[k].sort(function (a, b) { return a[0] - b[0]; }); });
+    var n = this.names;
+    Object.keys(n).forEach(function (k) { if (progs[n[k]]) names[k] = n[k]; });
+    return { names: names, progs: progs };
   };
 
   /** Télécharge et analyse le guide. onProgress(octets) pendant le téléchargement. */
-  function download(url, content, onProgress) {
+  function download(url, filter, onProgress) {
     return fetch(url, { cache: 'no-store' }).then(function (res) {
       if (!res.ok) throw new Error('Guide TV : erreur du serveur (' + res.status + ')');
       var reader = res.body.getReader();
-      var parser = new Parser(content);
+      var parser = new Parser(filter);
       var total = 0;
       return reader.read().then(function (first) {
         if (first.done) throw new Error('Guide TV vide');
@@ -198,24 +189,64 @@ var EPG = (function () {
     return m[1] + '/xmltv.php?username=' + params.username + '&password=' + params.password;
   }
 
-  /** Guide chargé : recherche du programme en cours / à venir. */
-  function Guide(data) { this.data = data || {}; this.count = Object.keys(this.data).length; }
-  Guide.prototype.list = function (ch) { return (ch && this.data[ch.url]) || []; };
-  Guide.prototype.now = function (ch, t) {
-    t = t || Date.now();
-    var l = this.list(ch);
-    for (var i = 0; i < l.length; i++) if (t >= l[i][0] && t < l[i][1]) return l[i];
-    return null;
+  var BUCKETS = 32;
+  function bucketOf(id) {
+    var h = 0;
+    for (var i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0;
+    return Math.abs(h) % BUCKETS;
+  }
+
+  /** Découpe le résultat d'une analyse en paquets à enregistrer : { meta, buckets[] }. */
+  function split(result) {
+    var buckets = [], ids = Object.keys(result.progs);
+    for (var i = 0; i < BUCKETS; i++) buckets.push({});
+    ids.forEach(function (id) { buckets[bucketOf(id)][id] = result.progs[id]; });
+    return { meta: { v: 2, names: result.names, ids: ids, count: ids.length }, buckets: buckets };
+  }
+
+  /**
+   * Guide chargé. meta : { names, ids, count } ; loadBucket(n) → promesse du paquet n ;
+   * onLoad() est appelé quand un paquet demandé arrive (pour rafraîchir l'écran).
+   */
+  function Guide(meta, loadBucket, onLoad) {
+    meta = meta || {};
+    this.names = meta.names || {};
+    this.ids = new Set(meta.ids || []);
+    this.count = meta.count || 0;
+    this.loadBucket = loadBucket;
+    this.onLoad = onLoad;
+    this.buckets = new Map();
+    this.pending = {};
+  }
+  Guide.prototype.idOf = function (ch) {
+    if (!ch || !this.count) return null;
+    if (ch.tvgId) { var t = String(ch.tvgId).toLowerCase(); if (this.ids.has(t)) return t; }
+    var k = ch.tvgName && normalize(ch.tvgName);
+    if (k && this.names[k]) return this.names[k];
+    k = normalize(ch.name);
+    return (k && this.names[k]) || null;
   };
-  Guide.prototype.next = function (ch, t) {
-    t = t || Date.now();
-    var l = this.list(ch);
-    for (var i = 0; i < l.length; i++) if (l[i][0] >= t) return l[i];
-    return null;
+  Guide.prototype.list = function (ch) {
+    var id = this.idOf(ch);
+    if (!id) return [];
+    var b = bucketOf(id), data = this.buckets.get(b);
+    if (data) { this.buckets.delete(b); this.buckets.set(b, data); return data[id] || []; }
+    if (!this.pending[b] && this.loadBucket) {
+      var self = this;
+      this.pending[b] = true;
+      this.loadBucket(b).then(function (d) {
+        delete self.pending[b];
+        self.buckets.set(b, d || {});
+        // 12 paquets en mémoire au plus.
+        while (self.buckets.size > 12) self.buckets.delete(self.buckets.keys().next().value);
+        if (self.onLoad) self.onLoad();
+      }).catch(function () { delete self.pending[b]; });
+    }
+    return [];
   };
-  Guide.prototype.upcoming = function (ch, n, t) {
-    t = t || Date.now();
-    return this.list(ch).filter(function (p) { return p[1] > t; }).slice(0, n);
+  Guide.prototype.loading = function (ch) {
+    var id = this.idOf(ch);
+    return !!(id && this.pending[bucketOf(id)]);
   };
 
   function progress(p, t) {
@@ -223,7 +254,7 @@ var EPG = (function () {
     return p[1] <= p[0] ? 0 : Math.max(0, Math.min(1, (t - p[0]) / (p[1] - p[0])));
   }
 
-  return { Parser: Parser, Guide: Guide, download: download, xtreamUrl: xtreamUrl, parseTime: parseTime, normalize: normalize, progress: progress };
+  return { Parser: Parser, Guide: Guide, split: split, BUCKETS: BUCKETS, download: download, xtreamUrl: xtreamUrl, parseTime: parseTime, normalize: normalize, progress: progress };
 })();
 
 if (typeof module !== 'undefined') module.exports = EPG;

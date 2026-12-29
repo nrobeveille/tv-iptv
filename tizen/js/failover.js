@@ -28,7 +28,7 @@ App.nextPlaylist = function () {
   return null;
 };
 
-App.offerFailover = function (reason, resumeKey) {
+App.offerFailover = function (reason, resume) {
   if (!App.failoverEnabled() || App.failover.prompting) return;
   var cur = App.activePlaylist();
   if (!cur) return;
@@ -55,7 +55,7 @@ App.offerFailover = function (reason, resumeKey) {
       action();
     }
     Modal.menu('Le flux « ' + cur.name + ' » ne fonctionne pas', [
-      { label: 'Passer à « ' + next.name + ' »', action: function () { finish(function () { App.switchToPlaylist(next, resumeKey); }); } },
+      { label: 'Passer à « ' + next.name + ' »', action: function () { finish(function () { App.switchToPlaylist(next, resume); }); } },
       { label: 'Réessayer « ' + cur.name + ' »', action: function () { finish(function () { App.failover.tried = []; App.retryCurrent(); }); } },
       { label: 'Rester sur « ' + cur.name + ' »', action: function () { finish(function () { App.failover.tried = []; }); } },
     ], subtitle());
@@ -66,16 +66,16 @@ App.offerFailover = function (reason, resumeKey) {
       seconds--;
       var p = dialog.querySelector('p');
       if (p) p.textContent = subtitle();
-      if (seconds <= 0) finish(function () { Modal.close(); App.switchToPlaylist(next, resumeKey); });
+      if (seconds <= 0) finish(function () { Modal.close(); App.switchToPlaylist(next, resume); });
     }, 1000);
   });
 };
 
-App.switchToPlaylist = function (p, resumeKey) {
+App.switchToPlaylist = function (p, resume) {
   var top = App.top();
   if (top && top.isPlayer) App.pop();
   App.failover.failures = [];
-  App.pendingResumeKey = resumeKey || null;
+  App.pendingResume = resume || null;
   toast('Passage au flux « ' + p.name + ' »…');
   App.setActive(p.id);
 };
@@ -89,18 +89,11 @@ App.retryCurrent = function () {
 
 /** Après une bascule : relance la chaîne (ou le film) qu'on regardait, si le nouveau flux l'a. */
 App.resumeAfterSwitch = function () {
-  var key = App.pendingResumeKey;
-  if (!key) return;
-  App.pendingResumeKey = null;
-  var ch = App.lookup(key);
-  if (!ch) { toast('Cette chaîne n\'existe pas sur le flux « ' + App.activePlaylist().name + ' »'); return; }
-  if (ch.type === 'live') {
-    var cat = App.content.live.filter(function (c) { return c.name === ch.group; })[0];
-    var list = cat ? cat.items : [ch];
-    App.play(list, Math.max(0, list.indexOf(ch)));
-  } else {
-    App.play([ch], 0);
-  }
+  var snap = App.pendingResume;
+  if (!snap) return;
+  App.pendingResume = null;
+  var p = App.activePlaylist();
+  App.playSnap(snap, '« ' + App.snapLabel(snap) + ' » n\'existe pas sur le flux « ' + (p ? p.name : '') + ' »');
 };
 
 /** Une chaîne ne se lance pas (après les reconnexions automatiques du lecteur). */
@@ -110,14 +103,14 @@ App.reportPlaybackFailure = function (channel, message) {
   f.failures = f.failures.filter(function (x) { return now - x.time < 5 * 60000 && x.key !== key; });
   f.failures.push({ key: key, time: now });
   var twoChannels = f.failures.length >= 2;
-  var xt = App.content && App.content.xtream;
-  if (!xt) {
-    if (twoChannels) App.offerFailover('Plusieurs chaînes ne se lancent pas', key);
+  var snap = App.snapshot(channel);
+  if (!App.isXtream()) {
+    if (twoChannels) App.offerFailover('Plusieurs chaînes ne se lancent pas', snap);
     return;
   }
-  Xtream.checkAccount({ host: xt.host, user: xt.user, pass: xt.pass })
-    .then(function () { if (twoChannels) App.offerFailover('Plusieurs chaînes ne se lancent pas', key); })
-    .catch(function (e) { App.offerFailover('Compte IPTV : ' + (e.message || 'injoignable'), key); });
+  Xtream.checkAccount(App.catalog.acc)
+    .then(function () { if (twoChannels) App.offerFailover('Plusieurs chaînes ne se lancent pas', snap); })
+    .catch(function (e) { App.offerFailover('Compte IPTV : ' + (e.message || 'injoignable'), snap); });
 };
 
 /** Lecture réussie : le flux fonctionne. */

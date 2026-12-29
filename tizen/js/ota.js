@@ -288,7 +288,7 @@ App.applyRemoteConfig = function (cfg, fp) {
     var p = { id: d.id, name: d.name, kind: d.kind, url: d.url, host: d.host, username: d.username, password: d.password, epgUrl: d.epg };
     var old = before[d.id];
     if (old && credsOf(old) !== credsOf(p)) {
-      DB.del('pl:' + p.id); DB.del('xt:' + p.id); DB.del('epg:' + p.id); Store.set('plmeta:' + p.id, {});
+      App.dropCaches(p.id); Store.set('plmeta:' + p.id, {});
       if (p.id === activeBefore) activeTouched = true;
     } else if (old && (old.epgUrl || '') !== p.epgUrl) {
       DB.del('epg:' + p.id);
@@ -298,7 +298,7 @@ App.applyRemoteConfig = function (cfg, fp) {
   });
   s.playlists.forEach(function (p) {
     if (isRemoteId(p.id) && !cfg.items.some(function (d) { return d.id === p.id; })) {
-      DB.del('pl:' + p.id); DB.del('xt:' + p.id); DB.del('epg:' + p.id);
+      App.dropCaches(p.id);
     }
   });
   s.playlists = remotes.concat(s.playlists.filter(function (p) { return !isRemoteId(p.id); }));
@@ -308,7 +308,7 @@ App.applyRemoteConfig = function (cfg, fp) {
   App.save();
   App.remoteConfig.status = 'uptodate';
   toast('Configuration appliquée : ' + remotes.length + ' flux');
-  if (s.activeId !== activeBefore || activeTouched || !App.content) {
+  if (s.activeId !== activeBefore || activeTouched || !App.catalog) {
     App.autoResumeDone = true;
     App.section = 'live';
     App.loadActive();

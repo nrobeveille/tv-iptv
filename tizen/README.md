@@ -165,7 +165,32 @@ comparés sans préfixe pays ni qualité ni langue (« FR| TF1 HD » = « TF1 »
 Si un nom a légèrement changé, l'appli retrouve le plus proche (distance de Levenshtein), avec
 des garde-fous : mêmes numéros obligatoires (France 2 ≠ France 3), tolérance de 0 lettre pour les
 noms de 4 caractères ou moins, 1 jusqu'à 8, 2 jusqu'à 15, 3 au-delà, et rien si deux candidats
-sont aussi proches. L'association est faite au chargement de la playlist puis enregistrée.
+sont aussi proches. L'association est faite une fois (dès que les chaînes du nouveau flux sont
+en cache, ou quand tu ouvres le favori) puis enregistrée.
+
+Chaque favori garde aussi son nom, son logo et de quoi relancer le flux : la liste s'affiche et
+se lance tout de suite, sans charger tout le catalogue.
+
+## Gros catalogues (des dizaines de milliers de chaînes)
+
+L'appli ne charge plus tout le catalogue en mémoire :
+
+- au démarrage, seule la **liste des catégories** est chargée (quelques Ko) ;
+- une catégorie est chargée **quand tu l'ouvres** : depuis le cache de la TV, sinon depuis le
+  serveur (compte Xtream : une requête par catégorie) ;
+- seules les dernières catégories ouvertes restent en mémoire (environ 20 000 éléments) ;
+- en arrière-plan, le reste du catalogue est mis en cache petit à petit (plus lentement pendant
+  la lecture) ; un lien M3U est mis en cache en entier dès le téléchargement ;
+- la **recherche** parcourt les catégories une par une dans le cache (et demande au serveur
+  celles qui manquent) : elle couvre tout le catalogue sans tout garder en mémoire ;
+- « Toutes les chaînes / tous les films » n'apparaît que pour les catalogues de 5 000 éléments
+  ou moins ;
+- le guide TV ne garde que la fenêtre de -1 h à +12 h, rangée par paquets lus à la demande ;
+  avec un compte Xtream, il est téléchargé une fois toutes les chaînes en cache (en attendant,
+  le programme est demandé chaîne par chaîne).
+
+Test sur PC avec un faux serveur à 47 000 chaînes, 30 000 films et 8 000 séries : mémoire
+JavaScript de 22 Mo à 3 Mo, accueil prêt en 0,2 s au lieu de 3,7 s.
 
 ## Configuration à distance (lien et identifiants IPTV)
 
@@ -266,11 +291,15 @@ tizen/
 │   ├── files.js        liste des fichiers de l'appli (lanceur + build du paquet de mise à jour)
 │   ├── ota.js          mise à jour à distance et configuration à distance au démarrage
 │   ├── util.js         touches de la télécommande, stockage, formatage
-│   ├── m3u.js          lecture de la playlist M3U (chaînes / films / séries)
-│   ├── epg.js          guide TV XMLTV lu au fil de l'eau (gzip compris)
+│   ├── m3u.js          lecture de la playlist M3U au fil du téléchargement, rangée par catégorie
+│   ├── xtream.js       API Xtream (catégories, contenu d'une catégorie, épisodes, guide court)
+│   ├── epg.js          guide TV XMLTV lu au fil de l'eau (gzip compris), rangé par paquets
+│   ├── catalog.js      catalogue chargé catégorie par catégorie (cache IndexedDB + mémoire limitée)
 │   ├── player.js       lecteur AVPlay (ou <video> sur PC)
 │   ├── ui.js           listes et grilles virtuelles, navigation, fenêtres
 │   ├── player-screen.js écran de lecture
-│   └── app.js          état, chargement, rubriques, paramètres, mises à jour
+│   ├── app.js          état, chargement, rubriques, paramètres
+│   ├── favorites.js    favoris, récentes, rapprochement par nom (Levenshtein)
+│   └── failover.js     bascule vers le flux suivant en cas de panne
 └── scripts/            installation sur la TV (Windows / macOS / Linux)
 ```

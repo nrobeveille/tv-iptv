@@ -344,10 +344,13 @@ PlayerScreen.prototype.jumpToNumber = function () {
   for (var i = 0; i < this.items.length; i++) {
     if (this.items[i].number === n) { this.goTo(i); return; }
   }
-  var target = App.content && App.content.allLive.filter(function (c) { return c.number === n; })[0];
-  if (!target) { toast('Pas de chaîne n° ' + n); return; }
-  var cat = App.content.live.filter(function (g) { return g.name === target.group; })[0];
-  this.items = cat ? cat.items : [target];
-  this.index = -1;
-  this.goTo(this.items.indexOf(target));
+  // Pas dans la liste en cours : recherche dans tout le catalogue (cache de la TV).
+  var self = this;
+  App.findByNumber(n).then(function (r) {
+    if (App.top() !== self) return;
+    if (!r) { toast('Pas de chaîne n° ' + n); return; }
+    self.items = r.list;
+    self.index = -1;
+    self.goTo(r.index);
+  });
 };

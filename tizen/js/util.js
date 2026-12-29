@@ -128,10 +128,42 @@ var DB = (function () {
       });
     });
   }
+  function range(prefix) { return IDBKeyRange.bound(prefix, prefix + '\uffff'); }
   return {
     get: function (key) { return run('readonly', function (s) { return s.get(key); }).catch(function () { return undefined; }); },
     set: function (key, value) { return run('readwrite', function (s) { return s.put(value, key); }); },
     del: function (key) { return run('readwrite', function (s) { return s.delete(key); }).catch(function () { }); },
+    /** Supprime toutes les clés qui commencent par prefix. */
+    delPrefix: function (prefix) { return run('readwrite', function (s) { return s.delete(range(prefix)); }).catch(function () { }); },
+    /** Clés qui commencent par prefix (sans lire les valeurs). */
+    keys: function (prefix) {
+      return open().then(function (db) {
+        return new Promise(function (resolve) {
+          var store = db.transaction('kv', 'readonly').objectStore('kv');
+          if (store.getAllKeys) {
+            var req = store.getAllKeys(range(prefix));
+            req.onsuccess = function () { resolve(req.result || []); };
+            req.onerror = function () { resolve([]); };
+            return;
+          }
+          var out = [], cur = store.openKeyCursor ? store.openKeyCursor(range(prefix)) : store.openCursor(range(prefix));
+          cur.onsuccess = function () { var c = cur.result; if (c) { out.push(c.key); c.continue(); } else resolve(out); };
+          cur.onerror = function () { resolve(out); };
+        });
+      }).catch(function () { return []; });
+    },
+    /**
+     * Écrit plusieurs valeurs [[clé, valeur], …] en une seule transaction ; avec clearPrefix,
+     * efface d'abord les clés qui commencent par ce préfixe (dans la même transaction).
+     */
+    setMany: function (entries, clearPrefix) {
+      return run('readwrite', function (s) {
+        if (clearPrefix) s.delete(range(clearPrefix));
+        var last = null;
+        entries.forEach(function (e) { last = s.put(e[1], e[0]); });
+        return last;
+      });
+    },
   };
 })();
 

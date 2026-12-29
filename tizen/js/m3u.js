@@ -1,7 +1,15 @@
 /*
- * Lecture d'une playlist M3U « étendue » (format IPTV).
+ * Lecture d'une playlist M3U « étendue » (format IPTV), au fil du téléchargement : le texte n'est
+ * jamais gardé en entier en mémoire. Les entrées sont rangées par catégorie sous une forme
+ * compacte (tableaux), puis enregistrées dans le cache de la TV par le catalogue.
+ *
  * Les comptes Xtream exportés en M3U mélangent chaînes, films (/movie/) et épisodes (/series/) :
- * on les répartit automatiquement, et on regroupe les épisodes par série et par saison.
+ * ils sont répartis automatiquement, et les épisodes regroupés par série et par saison.
+ *
+ * Lignes compactes :
+ *   chaîne  : [nom, url, logo, tvgId, numéro, userAgent, referer, tvgName]
+ *   film    : [nom, url, logo]
+ *   série   : [nom, affiche, [[titre, url, image, saison, épisode], …]]
  */
 'use strict';
 
@@ -43,137 +51,124 @@ var M3U = (function () {
     return 'live';
   }
 
-  function episodeInfo(ch) {
-    var m = EP_SXXEXX.exec(ch.name) || EP_FR.exec(ch.name);
-    if (m) {
-      var name = m[1].trim().replace(/[\-_.:| ]+$/, '') || ch.name;
-      ch.seriesName = name;
-      ch.season = parseInt(m[2], 10) || 1;
-      ch.episode = parseInt(m[3], 10) || 0;
-    } else {
-      ch.seriesName = ch.name;
-      ch.season = 1;
-      ch.episode = 0;
-    }
-    return ch;
-  }
-
   function nonEmpty(v) { return v && v.trim() ? v.trim() : null; }
 
-  /** Analyse le texte d'une playlist et renvoie le contenu prêt à afficher. */
-  function parse(text) {
-    var live = new Map(), movies = new Map(), series = new Map();
-    var headerEpg = null;
-    var info = null, group = null, ua = null, ref = null;
-    var liveNumber = 0;
+  /** Analyseur incrémental : feed(texte) autant de fois que nécessaire, puis finish(). */
+  function Parser() {
+    this.rest = '';
+    this.first = true;
+    this.headerEpg = null;
+    this.live = new Map();
+    this.movies = new Map();
+    this.series = new Map(); // catégorie → (série → épisodes)
+    this.info = null;
+    this.group = null;
+    this.ua = null;
+    this.ref = null;
+    this.liveNumber = 0;
+    this.count = 0;
+  }
 
-    var pos = 0, len = text.length;
-    if (text.charCodeAt(0) === 0xfeff) pos = 1;
-    while (pos < len) {
-      var nl = text.indexOf('\n', pos);
-      if (nl < 0) nl = len;
-      var line = text.slice(pos, nl).trim();
-      pos = nl + 1;
-      if (!line) continue;
+  Parser.prototype.feed = function (chunk) {
+    var text = this.rest + chunk;
+    var start = 0;
+    while (true) {
+      var nl = text.indexOf('\n', start);
+      if (nl < 0) break;
+      this.line(text.slice(start, nl));
+      start = nl + 1;
+    }
+    this.rest = text.slice(start);
+  };
 
-      if (line.charCodeAt(0) === 35) { // '#'
-        var upper = line.slice(0, 12).toUpperCase();
-        if (upper.indexOf('#EXTM3U') === 0) {
-          var a = attributes(line);
-          var e = a['url-tvg'] || a['x-tvg-url'] || a['tvg-url'];
-          if (e) headerEpg = e.split(',')[0].trim() || null;
-        } else if (upper.indexOf('#EXTINF') === 0) {
-          info = line;
-        } else if (upper.indexOf('#EXTGRP:') === 0) {
-          group = line.slice(8).trim();
-        } else if (upper.indexOf('#EXTVLCOPT:') === 0) {
-          var opt = line.slice(11);
-          var k = opt.split('=')[0].trim().toLowerCase();
-          var v = opt.slice(opt.indexOf('=') + 1).trim();
-          if (k === 'http-user-agent') ua = v;
-          else if (k === 'http-referrer' || k === 'http-referer') ref = v;
-        }
-        continue;
+  Parser.prototype.line = function (raw) {
+    var line = raw.trim();
+    if (this.first) {
+      if (line.charCodeAt(0) === 0xfeff) line = line.slice(1);
+      this.first = false;
+    }
+    if (!line) return;
+    if (line.charCodeAt(0) === 35) { // '#'
+      var upper = line.slice(0, 12).toUpperCase();
+      if (upper.indexOf('#EXTM3U') === 0) {
+        var a = attributes(line);
+        var e = a['url-tvg'] || a['x-tvg-url'] || a['tvg-url'];
+        if (e) this.headerEpg = e.split(',')[0].trim() || null;
+      } else if (upper.indexOf('#EXTINF') === 0) {
+        this.info = line;
+      } else if (upper.indexOf('#EXTGRP:') === 0) {
+        this.group = line.slice(8).trim();
+      } else if (upper.indexOf('#EXTVLCOPT:') === 0) {
+        var opt = line.slice(11);
+        var k = opt.split('=')[0].trim().toLowerCase();
+        var v = opt.slice(opt.indexOf('=') + 1).trim();
+        if (k === 'http-user-agent') this.ua = v;
+        else if (k === 'http-referrer' || k === 'http-referer') this.ref = v;
       }
-
-      var url = line;
-      var attrs = info ? attributes(info) : {};
-      var ts = info ? titleStart(info) : -1;
-      var title = (ts >= 0 ? info.slice(ts + 1).trim() : '') || nonEmpty(attrs['tvg-name']) ||
-        url.split('?')[0].slice(url.split('?')[0].lastIndexOf('/') + 1);
-      var g = nonEmpty(attrs['group-title']) || nonEmpty(group) || NO_GROUP;
-      var type = typeOf(url, title);
-      var ch = {
-        name: title,
-        url: url,
-        logo: nonEmpty(attrs['tvg-logo']),
-        group: g,
-        tvgId: nonEmpty(attrs['tvg-id']),
-        tvgName: nonEmpty(attrs['tvg-name']),
-        type: type,
-        ua: ua || nonEmpty(attrs['user-agent']),
-        ref: ref || nonEmpty(attrs['referrer']),
-        number: 0,
-      };
-      if (type === 'live') {
-        ch.number = ++liveNumber;
-        if (!live.has(g)) live.set(g, []);
-        live.get(g).push(ch);
-      } else if (type === 'movie') {
-        if (!movies.has(g)) movies.set(g, []);
-        movies.get(g).push(ch);
-      } else {
-        episodeInfo(ch);
-        if (!series.has(g)) series.set(g, new Map());
-        var shows = series.get(g);
-        if (!shows.has(ch.seriesName)) shows.set(ch.seriesName, []);
-        shows.get(ch.seriesName).push(ch);
-      }
-      info = null; group = null; ua = null; ref = null;
+      return;
     }
 
-    function cats(map) {
-      var out = [];
-      map.forEach(function (items, name) { out.push({ name: name, items: items }); });
-      return out;
+    var url = line, info = this.info;
+    var attrs = info ? attributes(info) : {};
+    var ts = info ? titleStart(info) : -1;
+    var path = url.split('?')[0];
+    var title = (ts >= 0 ? info.slice(ts + 1).trim() : '') || nonEmpty(attrs['tvg-name']) || path.slice(path.lastIndexOf('/') + 1);
+    var g = nonEmpty(attrs['group-title']) || nonEmpty(this.group) || NO_GROUP;
+    var logo = nonEmpty(attrs['tvg-logo']);
+    var type = typeOf(url, title);
+    this.count++;
+    if (type === 'live') {
+      if (!this.live.has(g)) this.live.set(g, []);
+      this.live.get(g).push([title, url, logo, nonEmpty(attrs['tvg-id']), ++this.liveNumber,
+        this.ua || nonEmpty(attrs['user-agent']), this.ref || nonEmpty(attrs['referrer']), nonEmpty(attrs['tvg-name'])]);
+    } else if (type === 'movie') {
+      if (!this.movies.has(g)) this.movies.set(g, []);
+      this.movies.get(g).push([title, url, logo]);
+    } else {
+      var m = EP_SXXEXX.exec(title) || EP_FR.exec(title);
+      var show = title, season = 1, episode = 0;
+      if (m) {
+        show = m[1].trim().replace(/[\-_.:| ]+$/, '') || title;
+        season = parseInt(m[2], 10) || 1;
+        episode = parseInt(m[3], 10) || 0;
+      }
+      if (!this.series.has(g)) this.series.set(g, new Map());
+      var shows = this.series.get(g);
+      if (!shows.has(show)) shows.set(show, []);
+      shows.get(show).push([title, url, logo, season, episode]);
     }
+    this.info = null; this.group = null; this.ua = null; this.ref = null;
+  };
 
-    var seriesCats = [];
-    series.forEach(function (shows, g) {
-      var items = [];
-      shows.forEach(function (episodes, name) {
+  /** Fin du texte : catégories { live, movie, series } → [ [nom, lignes], … ]. */
+  Parser.prototype.finish = function () {
+    if (this.rest) { this.line(this.rest); this.rest = ''; }
+    var out = { headerEpg: this.headerEpg, live: [], movie: [], series: [], count: this.count };
+    this.live.forEach(function (rows, name) { out.live.push([name, rows]); });
+    this.movies.forEach(function (rows, name) { out.movie.push([name, rows]); });
+    this.series.forEach(function (shows, name) {
+      var rows = [];
+      shows.forEach(function (eps, show) {
         var counter = 0;
-        episodes.forEach(function (e) { if (!e.episode) e.episode = ++counter; });
-        episodes.sort(function (a, b) { return a.season - b.season || a.episode - b.episode; });
-        var seasons = [];
-        episodes.forEach(function (e) { if (seasons.indexOf(e.season) < 0) seasons.push(e.season); });
-        seasons.sort(function (a, b) { return a - b; });
+        eps.forEach(function (e) { if (!e[4]) e[4] = ++counter; });
+        eps.sort(function (a, b) { return a[3] - b[3] || a[4] - b[4]; });
         var poster = null;
-        for (var i = 0; i < episodes.length && !poster; i++) poster = episodes[i].logo;
-        items.push({ key: 'series:' + g + ':' + name, name: name, group: g, poster: poster, episodes: episodes, seasons: seasons });
+        for (var i = 0; i < eps.length && !poster; i++) poster = eps[i][2];
+        rows.push([show, poster, eps]);
       });
-      seriesCats.push({ name: g, items: items });
+      out.series.push([name, rows]);
     });
+    return out;
+  };
 
-    return build(cats(live), cats(movies), seriesCats, headerEpg);
+  /** Tout le texte d'un coup (tests). */
+  function parseText(text) {
+    var p = new Parser();
+    p.feed(text);
+    return p.finish();
   }
 
-  function build(live, movies, series, headerEpg) {
-    var c = { live: live, movies: movies, series: series, headerEpg: headerEpg };
-    c.allLive = [].concat.apply([], live.map(function (x) { return x.items; }));
-    c.allMovies = [].concat.apply([], movies.map(function (x) { return x.items; }));
-    c.allSeries = [].concat.apply([], series.map(function (x) { return x.items; }));
-    c.byKey = new Map();
-    c.allMovies.forEach(function (m) { c.byKey.set(m.url, m); });
-    c.allLive.forEach(function (l) { c.byKey.set(l.url, l); });
-    c.seriesByKey = new Map();
-    c.allSeries.forEach(function (s) { c.seriesByKey.set(s.key, s); });
-    c.isEmpty = !c.allLive.length && !c.allMovies.length && !c.allSeries.length;
-    return c;
-  }
-
-  return { parse: parse, NO_GROUP: NO_GROUP };
+  return { Parser: Parser, parseText: parseText, NO_GROUP: NO_GROUP };
 })();
 
-// Pour les tests sous Node.
 if (typeof module !== 'undefined') module.exports = M3U;

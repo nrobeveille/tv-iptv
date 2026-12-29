@@ -52,114 +52,77 @@ var Xtream = (function () {
     });
   }
 
-  /** Télécharge tout le catalogue (sans les épisodes, chargés à l'ouverture d'une série). */
-  function download(acc, onProgress) {
-    var raw = { host: acc.host, user: acc.user, pass: acc.pass };
+  var ACTIONS = {
+    live: ['get_live_categories', 'get_live_streams'],
+    movie: ['get_vod_categories', 'get_vod_streams'],
+    series: ['get_series_categories', 'get_series'],
+  };
+
+  /**
+   * Compte + listes des catégories (quelques Ko) : c'est tout ce qui est chargé au démarrage.
+   * Le contenu de chaque catégorie est demandé plus tard, à l'ouverture (voir category).
+   */
+  function index(acc, onProgress) {
     if (onProgress) onProgress('Connexion au compte…');
     return api(acc, null).then(function (info) {
       var u = info && info.user_info;
       if (!u || String(u.auth) !== '1') throw new Error('Identifiant ou mot de passe refusé');
       if (u.status && u.status !== 'Active') throw new Error('Abonnement ' + ({ Expired: 'expiré', Banned: 'banni', Disabled: 'désactivé' }[u.status] || u.status));
-      raw.account = {
-        expires: u.exp_date ? +u.exp_date * 1000 : null,
-        maxConnections: u.max_connections,
-        activeConnections: u.active_cons,
-        formats: u.allowed_output_formats || [],
+      var out = {
+        account: {
+          expires: u.exp_date ? +u.exp_date * 1000 : null,
+          maxConnections: u.max_connections,
+          activeConnections: u.active_cons,
+          formats: u.allowed_output_formats || [],
+        },
+        cats: { live: [], movie: [], series: [] },
       };
-      var steps = [
-        ['liveCats', 'get_live_categories', 'Catégories des chaînes…'],
-        ['live', 'get_live_streams', 'Chaînes…'],
-        ['vodCats', 'get_vod_categories', 'Catégories des films…'],
-        ['vod', 'get_vod_streams', 'Films…'],
-        ['seriesCats', 'get_series_categories', 'Catégories des séries…'],
-        ['series', 'get_series', 'Séries…'],
-      ];
-      return steps.reduce(function (chain, s) {
+      var types = ['live', 'movie', 'series'];
+      return types.reduce(function (chain, type, i) {
         return chain.then(function () {
-          if (onProgress) onProgress(s[2]);
-          return api(acc, s[1]).then(function (data) { raw[s[0]] = Array.isArray(data) ? data : []; })
-            .catch(function (e) { if (s[0] === 'live') throw e; raw[s[0]] = []; });
+          if (onProgress) onProgress('Catégories… (' + (i + 1) + '/3)');
+          return api(acc, ACTIONS[type][0]).then(function (list) {
+            out.cats[type] = (Array.isArray(list) ? list : []).map(function (c) {
+              return [String(c.category_id), String(c.category_name || 'Sans nom')];
+            });
+          }).catch(function (e) { if (type === 'live') throw e; });
         });
-      }, Promise.resolve());
-    }).then(function () { return raw; });
+      }, Promise.resolve()).then(function () { return out; });
+    });
   }
 
-  function catName(map, id) { return (id != null && map[String(id)]) || M3U.NO_GROUP; }
-
-  function group(items, catList, keyOf) {
-    var names = {};
-    var order = [];
-    (catList || []).forEach(function (c) { names[String(c.category_id)] = c.category_name; order.push(String(c.category_id)); });
-    var byCat = {};
-    items.forEach(function (it) {
-      var id = keyOf(it);
-      (byCat[id] = byCat[id] || []).push(it);
-    });
-    var out = [];
-    order.forEach(function (id) { if (byCat[id]) { out.push({ name: names[id], items: byCat[id] }); delete byCat[id]; } });
-    Object.keys(byCat).forEach(function (id) { out.push({ name: catName(names, id), items: byCat[id] }); });
-    return out;
+  /** Ligne compacte (tableau) d'un élément renvoyé par l'API. */
+  function compact(type, s) {
+    if (type === 'live') return [s.name || ('Chaîne ' + s.stream_id), s.stream_icon || null, s.stream_id, +s.num || 0, s.epg_channel_id || null];
+    if (type === 'movie') return [s.name || ('Film ' + s.stream_id), s.stream_icon || null, s.stream_id, s.container_extension || 'mp4'];
+    return [s.name || ('Série ' + s.series_id), s.cover || null, s.series_id, s.plot ? String(s.plot).slice(0, 400) : null];
   }
 
-  /** Transforme les données de l'API au même format que la lecture d'un M3U. */
-  function build(raw) {
-    var base = raw.host;
-    var u = encodeURIComponent(raw.user), pw = encodeURIComponent(raw.pass);
-    var formats = (raw.account && raw.account.formats) || [];
-    var liveExt = !formats.length || formats.indexOf('ts') >= 0 ? 'ts' : 'm3u8';
-    var liveCatNames = {}, vodCatNames = {}, seriesCatNames = {};
-    (raw.liveCats || []).forEach(function (c) { liveCatNames[String(c.category_id)] = c.category_name; });
-    (raw.vodCats || []).forEach(function (c) { vodCatNames[String(c.category_id)] = c.category_name; });
-    (raw.seriesCats || []).forEach(function (c) { seriesCatNames[String(c.category_id)] = c.category_name; });
-
-    var number = 0;
-    var live = (raw.live || []).map(function (s) {
-      number++;
-      return {
-        name: s.name || ('Chaîne ' + s.stream_id), url: base + '/live/' + u + '/' + pw + '/' + s.stream_id + '.' + liveExt,
-        logo: s.stream_icon || null, group: catName(liveCatNames, s.category_id), tvgId: s.epg_channel_id || null,
-        tvgName: s.name, type: 'live', number: +s.num || number, xtId: s.stream_id, catId: String(s.category_id),
-      };
+  /**
+   * Contenu d'une catégorie : { idCatégorie: lignes }. Certains serveurs ignorent
+   * category_id et renvoient tout le catalogue : chaque élément est alors rangé dans sa
+   * catégorie, et le catalogue met tout en cache d'un coup (une seule fois).
+   */
+  function category(acc, type, catId) {
+    return api(acc, ACTIONS[type][1], catId == null ? '' : '&category_id=' + encodeURIComponent(catId)).then(function (list) {
+      var groups = {};
+      if (catId != null) groups[catId] = [];
+      (Array.isArray(list) ? list : []).forEach(function (s) {
+        var id = s.category_id != null ? String(s.category_id) : String(catId);
+        (groups[id] = groups[id] || []).push(compact(type, s));
+      });
+      return groups;
     });
-    var movies = (raw.vod || []).map(function (s) {
-      return {
-        name: s.name || ('Film ' + s.stream_id), url: base + '/movie/' + u + '/' + pw + '/' + s.stream_id + '.' + (s.container_extension || 'mp4'),
-        logo: s.stream_icon || null, group: catName(vodCatNames, s.category_id), type: 'movie', number: 0, catId: String(s.category_id),
-      };
-    });
-    var shows = (raw.series || []).map(function (s) {
-      var g = catName(seriesCatNames, s.category_id);
-      return {
-        key: 'xseries:' + s.series_id, name: s.name || ('Série ' + s.series_id), group: g, poster: s.cover || null,
-        episodes: [], seasons: [], lazy: { seriesId: s.series_id }, catId: String(s.category_id),
-        plot: s.plot || null,
-      };
-    });
-
-    var content = {
-      live: group(live, raw.liveCats, function (x) { return x.catId; }),
-      movies: group(movies, raw.vodCats, function (x) { return x.catId; }),
-      series: group(shows, raw.seriesCats, function (x) { return x.catId; }),
-      headerEpg: base + '/xmltv.php?username=' + u + '&password=' + pw,
-      xtream: { host: base, user: raw.user, pass: raw.pass },
-      account: raw.account || null,
-    };
-    content.allLive = live;
-    content.allMovies = movies;
-    content.allSeries = shows;
-    content.byKey = new Map();
-    movies.forEach(function (m) { content.byKey.set(m.url, m); });
-    live.forEach(function (l) { content.byKey.set(l.url, l); });
-    content.seriesByKey = new Map();
-    shows.forEach(function (s) { content.seriesByKey.set(s.key, s); });
-    content.isEmpty = !live.length && !movies.length && !shows.length;
-    return content;
   }
+
+  /** Adresses des flux, calculées à la demande (les identifiants ne sont pas recopiés partout). */
+  function liveUrl(acc, id) { return acc.host + '/live/' + encodeURIComponent(acc.user) + '/' + encodeURIComponent(acc.pass) + '/' + id + '.' + (acc.liveExt || 'ts'); }
+  function movieUrl(acc, id, ext) { return acc.host + '/movie/' + encodeURIComponent(acc.user) + '/' + encodeURIComponent(acc.pass) + '/' + id + '.' + (ext || 'mp4'); }
+  function epgUrl(acc) { return acc.host + '/xmltv.php?username=' + encodeURIComponent(acc.user) + '&password=' + encodeURIComponent(acc.pass); }
 
   /** Charge les saisons et épisodes d'une série (une seule fois). */
-  function loadEpisodes(content, series) {
+  function loadEpisodes(acc, series) {
     if (!series.lazy || series.lazy.loaded) return Promise.resolve(series);
-    var acc = { host: content.xtream.host, user: content.xtream.user, pass: content.xtream.pass };
     return api(acc, 'get_series_info', '&series_id=' + encodeURIComponent(series.lazy.seriesId)).then(function (data) {
       var episodes = [];
       var eps = (data && data.episodes) || {};
@@ -192,8 +155,7 @@ var Xtream = (function () {
   }
 
   /** Programmes d'une chaîne via l'API (quand le guide XMLTV est indisponible). */
-  function shortEpg(content, channel) {
-    var acc = { host: content.xtream.host, user: content.xtream.user, pass: content.xtream.pass };
+  function shortEpg(acc, channel) {
     return api(acc, 'get_short_epg', '&stream_id=' + encodeURIComponent(channel.xtId) + '&limit=6').then(function (data) {
       return ((data && data.epg_listings) || []).map(function (p) {
         var start = p.start_timestamp ? +p.start_timestamp * 1000 : Date.parse(String(p.start).replace(' ', 'T'));
@@ -203,7 +165,10 @@ var Xtream = (function () {
     });
   }
 
-  return { fromPlaylist: fromPlaylist, checkAccount: checkAccount, download: download, build: build, loadEpisodes: loadEpisodes, shortEpg: shortEpg };
+  return {
+    fromPlaylist: fromPlaylist, checkAccount: checkAccount, index: index, category: category,
+    liveUrl: liveUrl, movieUrl: movieUrl, epgUrl: epgUrl, loadEpisodes: loadEpisodes, shortEpg: shortEpg,
+  };
 })();
 
 if (typeof module !== 'undefined') module.exports = Xtream;
