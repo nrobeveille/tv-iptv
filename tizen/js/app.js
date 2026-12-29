@@ -54,9 +54,140 @@ App.userAgent = function () {
   return ua == null ? USER_AGENTS.VLC : ua;
 };
 
-App.isFav = function (key) { return App.settings.favorites.indexOf(key) >= 0; };
+/**
+ * Clé stable d'une chaîne, d'un film, d'un épisode ou d'une série : basée sur le NOM (et pas
+ * sur l'adresse du flux, qui contient serveur et identifiants). Favoris, chaînes récentes et
+ * reprise de lecture survivent ainsi à un changement de fournisseur ou de mot de passe :
+ * « FR| TF1 HD » et « TF1 » donnent la même clé.
+ */
+var LANG_TAGS = /[\s\-_.|(\[]*\b(vf|vff|vfq|vostfr|vost|vo|multi|truefrench|french|subfrench)\b[)\]]*\s*$/i;
+function normName(n) {
+  var raw = String(n || '');
+  for (var i = 0; i < 3 && LANG_TAGS.test(raw); i++) raw = raw.replace(LANG_TAGS, '');
+  return EPG.normalize(raw) || String(n || '').toLowerCase().trim();
+}
 
-App.toggleFav = function (key, label) {
+/** Distance de Levenshtein, arrêtée dès qu'elle dépasse max (renvoie alors max + 1). */
+function levenshtein(a, b, max) {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  var prev = [], cur = [], i, j;
+  for (j = 0; j <= b.length; j++) prev[j] = j;
+  for (i = 1; i <= a.length; i++) {
+    cur = [i];
+    var rowMin = i;
+    for (j = 1; j <= b.length; j++) {
+      var cost = a.charCodeAt(i - 1) === b.charCodeAt(j - 1) ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (cur[j] < rowMin) rowMin = cur[j];
+    }
+    if (rowMin > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+/** Écart toléré : aucun pour les noms courts (TF1, M6), puis 1, 2 ou 3 lettres selon la longueur. */
+function fuzzyTolerance(len) { return len <= 4 ? 0 : len <= 8 ? 1 : len <= 15 ? 2 : 3; }
+function digitsOf(s) { return (s.match(/\d+/g) || []).join(','); }
+function mediaKey(it) {
+  if (!it) return '';
+  if (it.episodes) return 'series:' + normName(it.name);
+  if (it.type === 'series' && it.seriesName) return 'ep:' + normName(it.seriesName) + ':' + it.season + ':' + it.episode;
+  return (it.type || 'live') + ':' + normName(it.name);
+}
+
+/** Retrouve une chaîne ou un film par sa clé stable dans la playlist actuelle. */
+App.lookup = function (key) {
+  var c = App.content;
+  if (!c || !key) return null;
+  if (!c.byMediaKey) {
+    c.byMediaKey = new Map();
+    c.allMovies.forEach(function (m) { var k = mediaKey(m); if (!c.byMediaKey.has(k)) c.byMediaKey.set(k, m); });
+    c.allLive.forEach(function (l) { var k = mediaKey(l); if (!c.byMediaKey.has(k)) c.byMediaKey.set(k, l); });
+  }
+  return c.byMediaKey.get(key) || null;
+};
+
+/**
+ * Après un changement de playlist : chaque favori / chaîne récente / reprise de lecture dont le
+ * nom n'existe plus exactement est associé à la chaîne au nom le plus proche (Levenshtein),
+ * à condition d'avoir les mêmes numéros (France 2 ≠ France 3) et un seul candidat le plus
+ * proche. L'association est enregistrée : elle n'est faite qu'une fois.
+ */
+App.reconcileKeys = function (content) {
+  var index = { live: new Map(), movie: new Map(), series: new Map() };
+  content.allLive.forEach(function (c) { index.live.set(normName(c.name), true); });
+  content.allMovies.forEach(function (c) { index.movie.set(normName(c.name), true); });
+  content.allSeries.forEach(function (c) { index.series.set(normName(c.name), true); });
+  var lists = {};
+  Object.keys(index).forEach(function (t) {
+    lists[t] = [];
+    index[t].forEach(function (v, name) { lists[t].push(name); });
+  });
+  var cache = {};
+
+  function closest(type, name) {
+    var ck = type + '|' + name;
+    if (ck in cache) return cache[ck];
+    var result = null;
+    if (!index[type].has(name)) {
+      var max = fuzzyTolerance(name.length), digits = digitsOf(name);
+      if (max > 0) {
+        var best = max + 1, found = null, tie = false;
+        lists[type].forEach(function (cand) {
+          if (Math.abs(cand.length - name.length) > max || digitsOf(cand) !== digits) return;
+          var d = levenshtein(name, cand, Math.min(max, best));
+          if (d > max) return;
+          if (d < best) { best = d; found = cand; tie = false; }
+          else if (d === best && cand !== found) tie = true;
+        });
+        if (found && !tie) result = found;
+      }
+    }
+    cache[ck] = result;
+    return result;
+  }
+
+  /** Nouvelle clé si le nom a légèrement changé, sinon null. */
+  function remap(key) {
+    var m = /^(live|movie|series):(.*)$/.exec(key);
+    if (m) { var n = closest(m[1], m[2]); return n ? m[1] + ':' + n : null; }
+    var e = /^ep:(.*):(\d+):(\d+)$/.exec(key);
+    if (e) { var sn = closest('series', e[1]); return sn ? 'ep:' + sn + ':' + e[2] + ':' + e[3] : null; }
+    return null;
+  }
+
+  var s = App.settings, matched = 0;
+  function fixList(list, countIt) {
+    var out = [];
+    list.forEach(function (k) {
+      var n = remap(k);
+      if (n) { if (countIt) matched++; k = n; }
+      if (out.indexOf(k) < 0) out.push(k);
+    });
+    return out;
+  }
+  var before = JSON.stringify([s.favorites, s.recents, s.lastChannel]);
+  s.favorites = fixList(s.favorites, true);
+  s.recents = fixList(s.recents, false);
+  if (s.lastChannel) s.lastChannel = remap(s.lastChannel) || s.lastChannel;
+  if (JSON.stringify([s.favorites, s.recents, s.lastChannel]) !== before) App.save();
+
+  var all = App.positions.load(), posChanged = false;
+  Object.keys(all).forEach(function (k) {
+    var n = remap(k);
+    if (n && n !== k) { if (!all[n]) all[n] = all[k]; delete all[k]; posChanged = true; }
+  });
+  if (posChanged) Store.set('positions', all);
+  if (matched) toast(matched + ' favori' + (matched > 1 ? 's associés' : ' associé') + ' aux nouveaux noms de la playlist');
+  return matched;
+};
+
+App.isFav = function (item) { return App.settings.favorites.indexOf(mediaKey(item)) >= 0; };
+
+App.toggleFav = function (item) {
+  var key = mediaKey(item), label = item.name;
   var f = App.settings.favorites;
   var i = f.indexOf(key);
   if (i >= 0) { f.splice(i, 1); toast('« ' + label + ' » retiré des favoris'); }
@@ -68,22 +199,73 @@ App.toggleFav = function (key, label) {
 
 App.addRecent = function (ch) {
   if (ch.type !== 'live') return;
-  var r = App.settings.recents.filter(function (k) { return k !== ch.url; });
-  r.unshift(ch.url);
+  var key = mediaKey(ch);
+  var r = App.settings.recents.filter(function (k) { return k !== key; });
+  r.unshift(key);
   App.settings.recents = r.slice(0, 30);
-  App.settings.lastChannel = ch.url;
+  App.settings.lastChannel = key;
   App.save();
+};
+
+/**
+ * Anciennes clés (adresses des flux) → clés stables, pour ne pas perdre les favoris, l'historique
+ * et la reprise de lecture enregistrés avant ce changement.
+ */
+App.migrateKeys = function (content) {
+  var s = App.settings, changed = false;
+  var epByUrl = null;
+  function resolve(old) {
+    if (/^https?:\/\//i.test(old)) {
+      var it = content.byKey.get(old);
+      if (!it) {
+        if (!epByUrl) {
+          epByUrl = new Map();
+          content.allSeries.forEach(function (sr) { sr.episodes.forEach(function (e) { epByUrl.set(e.url, e); }); });
+        }
+        it = epByUrl.get(old);
+      }
+      return it ? mediaKey(it) : null;
+    }
+    if (/^xseries:/.test(old) || /^series:.*:/.test(old)) {
+      var sr = content.seriesByKey.get(old);
+      return sr ? mediaKey(sr) : null;
+    }
+    return null;
+  }
+  function convertList(list) {
+    var out = [];
+    list.forEach(function (k) {
+      var n = resolve(k);
+      if (n) changed = true;
+      n = n || k;
+      if (out.indexOf(n) < 0) out.push(n);
+    });
+    return out;
+  }
+  s.favorites = convertList(s.favorites);
+  s.recents = convertList(s.recents);
+  if (s.lastChannel) { var lc = resolve(s.lastChannel); if (lc) { s.lastChannel = lc; changed = true; } }
+  var all = App.positions.load(), posChanged = false;
+  Object.keys(all).forEach(function (k) {
+    var n = resolve(k);
+    if (n && n !== k) { if (!all[n]) all[n] = all[k]; delete all[k]; posChanged = true; }
+  });
+  if (posChanged) Store.set('positions', all);
+  if (changed) App.save();
 };
 
 /** Position de lecture des films / épisodes : { url: [ms, pourcentage] }. */
 App.positions = {
   all: null,
   load: function () { if (!this.all) this.all = Store.get('positions', {}); return this.all; },
-  get: function (key) { var p = this.load()[key]; return p ? p[0] : 0; },
-  progress: function (key) { var p = this.load()[key]; return p ? p[1] / 100 : 0; },
-  save: function (key, pos, dur) {
+  entry: function (item) { var a = this.load(); return a[mediaKey(item)] || (item && a[item.url]) || null; },
+  get: function (item) { var p = this.entry(item); return p ? p[0] : 0; },
+  progress: function (item) { var p = this.entry(item); return p ? p[1] / 100 : 0; },
+  save: function (item, pos, dur) {
     var all = this.load();
     if (dur <= 0) return;
+    var key = mediaKey(item);
+    if (item.url) delete all[item.url];
     if (pos < 30000 || pos > dur - 90000) delete all[key];
     else all[key] = [pos, Math.round(pos * 100 / dur)];
     var keys = Object.keys(all);
@@ -124,6 +306,8 @@ App.loadActive = function () {
 
 App.setContent = function (content, p) {
   App.content = content;
+  App.migrateKeys(content);
+  App.reconcileKeys(content);
   App.load = { loading: false, progress: null, error: null };
   App.invalidate();
   App.renderHome();
@@ -305,7 +489,7 @@ App.maybeResume = function () {
   App.autoResumeDone = true;
   var s = App.settings;
   if (!s.resumeLast || !s.lastChannel || App.screens.length > 1) return;
-  var ch = App.content.byKey.get(s.lastChannel);
+  var ch = App.lookup(s.lastChannel);
   if (!ch || ch.type !== 'live') return;
   var cat = App.content.live.filter(function (c) { return c.name === ch.group; })[0];
   var list = cat ? cat.items : [ch];
@@ -539,7 +723,7 @@ function channelRow(c, now) {
     artwork(c.logo, c.name, 'logo') +
     '<div class="txt"><div class="t1">' + esc(c.name) + '</div>' +
     (p ? '<div class="t2">' + esc(p[2]) + '</div>' + progressBar(EPG.progress(p, now), 'mini') : '') +
-    '</div>' + (App.isFav(c.url) ? '<span class="star">★</span>' : '') + '</div>';
+    '</div>' + (App.isFav(c) ? '<span class="star">★</span>' : '') + '</div>';
 }
 
 function categoryRow(c) {
@@ -562,9 +746,9 @@ function seasonsLabel(s) {
 function liveCategories() {
   var c = App.content, s = App.settings;
   var out = [];
-  var favs = c.allLive.filter(function (ch) { return s.favorites.indexOf(ch.url) >= 0; });
+  var favs = c.allLive.filter(function (ch) { return App.isFav(ch); });
   if (favs.length) out.push({ key: 'fav', label: '★ Favoris', items: favs });
-  var rec = s.recents.map(function (k) { return c.byKey.get(k); }).filter(function (ch) { return ch && ch.type === 'live'; });
+  var rec = s.recents.map(function (k) { return App.lookup(k); }).filter(function (ch) { return ch && ch.type === 'live'; });
   if (rec.length) out.push({ key: 'recent', label: 'Récentes', items: rec });
   out.push({ key: 'all', label: 'Toutes les chaînes', items: c.allLive });
   c.live.forEach(function (g) { out.push({ key: 'g:' + g.name, label: g.name, items: g.items }); });
@@ -676,7 +860,7 @@ var Sections = {
       render: function (ch) { return channelRow(ch, now); },
       onFocus: function (ch) { info.innerHTML = infoPanel(ch, now); },
       onEnter: function (ch, i) { App.liveCat = cats[selected].key; App.play(cats[selected].items, i); },
-      onLong: function (ch) { App.toggleFav(ch.url, ch.name); },
+      onLong: function (ch) { App.toggleFav(ch); },
       empty: 'Aucune chaîne',
     });
     function show(i) {
@@ -719,15 +903,15 @@ var Sections = {
       unit: 'films',
       categories: function () {
         var out = [];
-        var favs = c.allMovies.filter(function (m) { return App.isFav(m.url); });
+        var favs = c.allMovies.filter(function (m) { return App.isFav(m); });
         if (favs.length) out.push({ key: 'fav', label: '★ Favoris', items: favs });
         out.push({ key: 'all', label: 'Tous les films', items: c.allMovies });
         c.movies.forEach(function (g) { out.push({ key: 'g:' + g.name, label: g.name, items: g.items }); });
         return out;
       },
-      renderCell: function (m) { return posterCell(m.name, m.logo, App.isFav(m.url), App.positions.progress(m.url)); },
+      renderCell: function (m) { return posterCell(m.name, m.logo, App.isFav(m), App.positions.progress(m)); },
       onEnter: function (m) { App.play([m], 0); },
-      onLong: function (m) { App.toggleFav(m.url, m.name); },
+      onLong: function (m) { App.toggleFav(m); },
     });
   },
 
@@ -739,15 +923,15 @@ var Sections = {
       unit: 'séries',
       categories: function () {
         var out = [];
-        var favs = c.allSeries.filter(function (s) { return App.isFav(s.key); });
+        var favs = c.allSeries.filter(function (s) { return App.isFav(s); });
         if (favs.length) out.push({ key: 'fav', label: '★ Favoris', items: favs });
         out.push({ key: 'all', label: 'Toutes les séries', items: c.allSeries });
         c.series.forEach(function (g) { out.push({ key: 'g:' + g.name, label: g.name, items: g.items }); });
         return out;
       },
-      renderCell: function (s) { return posterCell(s.name, s.poster, App.isFav(s.key), 0, seasonsLabel(s)); },
+      renderCell: function (s) { return posterCell(s.name, s.poster, App.isFav(s), 0, seasonsLabel(s)); },
       onEnter: function (s) { App.push(new SeriesScreen(s)); },
-      onLong: function (s) { App.toggleFav(s.key, s.name); },
+      onLong: function (s) { App.toggleFav(s); },
     });
   },
 
@@ -758,9 +942,9 @@ var Sections = {
     el.innerHTML = '<div class="head"><h1>Favoris</h1><p>OK maintenu : retirer des favoris</p></div><div class="list favs"></div>';
     var now = Date.now();
     function items() {
-      var live = c.allLive.filter(function (x) { return App.isFav(x.url); });
-      var movies = c.allMovies.filter(function (x) { return App.isFav(x.url); });
-      var shows = c.allSeries.filter(function (x) { return App.isFav(x.key); });
+      var live = c.allLive.filter(function (x) { return App.isFav(x); });
+      var movies = c.allMovies.filter(function (x) { return App.isFav(x); });
+      var shows = c.allSeries.filter(function (x) { return App.isFav(x); });
       var out = [];
       if (live.length) out.push({ header: 'Chaînes' });
       live.forEach(function (x, i) { out.push({ kind: 'live', ch: x, list: live, i: i }); });
@@ -786,8 +970,8 @@ var Sections = {
         else if (it.kind === 'series') App.push(new SeriesScreen(it.s));
       },
       onLong: function (it) {
-        if (it.kind === 'series') App.toggleFav(it.s.key, it.s.name);
-        else if (it.ch) App.toggleFav(it.ch.url, it.ch.name);
+        if (it.kind === 'series') App.toggleFav(it.s);
+        else if (it.ch) App.toggleFav(it.ch);
       },
     });
     zone.setItems(items());
@@ -824,8 +1008,8 @@ var Sections = {
         else if (it.kind === 'series') App.push(new SeriesScreen(it.s));
       },
       onLong: function (it) {
-        if (it.kind === 'series') App.toggleFav(it.s.key, it.s.name);
-        else if (it.ch) App.toggleFav(it.ch.url, it.ch.name);
+        if (it.kind === 'series') App.toggleFav(it.s);
+        else if (it.ch) App.toggleFav(it.ch);
       },
     });
     function run() {
@@ -1140,8 +1324,8 @@ function SeriesScreen(series) {
   var season = 1;
   var eps = [];
   var fav = new RowZone(el.querySelector('.fav-row'), {
-    render: function () { return App.isFav(series.key) ? '★ Retirer des favoris' : '☆ Ajouter aux favoris'; },
-    onEnter: function () { App.toggleFav(series.key, series.name); fav.render(); },
+    render: function () { return App.isFav(series) ? '★ Retirer des favoris' : '☆ Ajouter aux favoris'; },
+    onEnter: function () { App.toggleFav(series); fav.render(); },
   });
   fav.setItems([1]);
   var seasons = new RowZone(el.querySelector('.seasons'), {
@@ -1155,7 +1339,7 @@ function SeriesScreen(series) {
     render: function (e) {
       var title = e.name.replace(series.name, '')
         .replace(/^[\s._\-:|]*(S\d{1,2}[\s._\-]*E\d{1,4}|Saison\s*\d+[\s._\-,]*[ÉE]pisode\s*\d+)[\s._\-:|]*/i, '') || ('Épisode ' + e.episode);
-      var p = App.positions.progress(e.url);
+      var p = App.positions.progress(e);
       return '<div class="episode"><span class="epnum">E' + pad2(e.episode) + '</span><div class="txt"><div class="t1">' + esc(title) + '</div>' +
         (p > 0 ? progressBar(p, 'mini') : '') + '</div>' + (p > 0 ? '<span class="pct">' + Math.round(p * 100) + ' %</span>' : '') + '</div>';
     },

@@ -46,7 +46,7 @@ PlayerScreen.prototype.savePosition = function () {
   var c = this.channel();
   if (!c || c.type === 'live') return;
   var d = Player.duration();
-  if (d > 0) App.positions.save(c.url, Player.time(), d);
+  if (d > 0) App.positions.save(c, Player.time(), d);
 };
 
 PlayerScreen.prototype.start = function () {
@@ -55,7 +55,7 @@ PlayerScreen.prototype.start = function () {
   var live = c.type === 'live';
   this.setError(null);
   this.$('.subtitle').innerHTML = '';
-  var startMs = live ? 0 : App.positions.get(c.url);
+  var startMs = live ? 0 : App.positions.get(c);
   Player.setAspect(App.settings.aspect);
   Player.open(c.url, { live: live, startMs: startMs, userAgent: c.ua || App.userAgent() }, {
     state: function (s) {
@@ -139,7 +139,7 @@ PlayerScreen.prototype.showBanner = function () {
   var cur = App.progNow(c, now, true), next = App.progNext(c, now);
   this.$('.banner').innerHTML = artwork(c.logo, c.name, 'banner-logo') +
     '<div class="txt"><div class="title">' + (c.number ? '<span class="num">' + c.number + '</span>' : '') + esc(c.name) +
-    (App.isFav(c.url) ? ' <span class="star">★</span>' : '') + '</div>' +
+    (App.isFav(c) ? ' <span class="star">★</span>' : '') + '</div>' +
     (cur ? '<div class="now">' + fmtTime(cur[0]) + ' – ' + fmtTime(cur[1]) + '  ' + esc(cur[2]) + '</div>' + progressBar(EPG.progress(cur, now), 'half') :
       '<div class="now faint">' + esc(c.group) + '</div>') +
     (next ? '<div class="next">Ensuite ' + fmtTime(next[0]) + '  ' + esc(next[2]) + '</div>' : '') +
@@ -215,7 +215,7 @@ PlayerScreen.prototype.openList = function () {
     rowHeight: 84,
     render: function (c, i) { return channelRow(c, now).replace('class="ch"', 'class="ch' + (i === self.index ? ' playing' : '') + '"'); },
     onEnter: function (c, i) { self.closePanel(); self.goTo(i); },
-    onLong: function (c) { App.toggleFav(c.url, c.name); zone.refresh(); },
+    onLong: function (c) { App.toggleFav(c); zone.refresh(); },
   });
   zone.setItems(this.items, this.index);
   zone.focus();
@@ -254,7 +254,7 @@ PlayerScreen.prototype.openOptions = function () {
           var i = curSub ? subs.indexOf(curSub) : -1;
           Player.setSubtitles(i + 1 >= subs.length ? null : subs[i + 1].index);
         } },
-      { title: App.isFav(c.url) ? 'Retirer des favoris' : 'Ajouter aux favoris', action: function () { App.toggleFav(c.url, c.name); } },
+      { title: App.isFav(c) ? 'Retirer des favoris' : 'Ajouter aux favoris', action: function () { App.toggleFav(c); } },
     ];
   }
   var zone = new ListZone(el.querySelector('.list'), {

@@ -153,6 +153,18 @@ Garde-fous :
 Ce qui demande encore le script d'installation : la toute première installation du lanceur, et
 les changements du paquet lui-même (`config.xml` : nom, icône, permissions).
 
+## Favoris, historique et reprise de lecture
+
+Ils sont retenus par le **nom** (pas par l'adresse du flux, qui contient serveur et identifiants) :
+ils survivent à un changement de fournisseur, d'identifiants ou de playlist. Les noms sont
+comparés sans préfixe pays ni qualité ni langue (« FR| TF1 HD » = « TF1 », « Dune (2024) VOSTFR » =
+« Dune (2024) »).
+
+Si un nom a légèrement changé, l'appli retrouve le plus proche (distance de Levenshtein), avec
+des garde-fous : mêmes numéros obligatoires (France 2 ≠ France 3), tolérance de 0 lettre pour les
+noms de 4 caractères ou moins, 1 jusqu'à 8, 2 jusqu'à 15, 3 au-delà, et rien si deux candidats
+sont aussi proches. L'association est faite au chargement de la playlist puis enregistrée.
+
 ## Configuration à distance (lien et identifiants IPTV)
 
 Pour changer le lien M3U ou les identifiants Xtream **sans être devant la TV** : l'appli relit à
