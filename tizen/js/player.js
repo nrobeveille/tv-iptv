@@ -20,14 +20,14 @@ var Player = (function () {
 
   function emit(name, a, b) { if (cb[name]) cb[name](a, b); }
 
-  function avListener() {
+  function avListener(fail) {
     return {
       onbufferingstart: function () { emit('buffering', true); },
       onbufferingprogress: function () { },
       onbufferingcomplete: function () { emit('buffering', false); emit('state', 'PLAYING'); },
       onstreamcompleted: function () { emit('ended'); },
       oncurrentplaytime: function () { },
-      onerror: function (type) { emit('error', String(type)); },
+      onerror: function (type) { fail(String(type)); },
       onevent: function () { },
       onsubtitlechange: function (duration, text) {
         emit('subtitle', text);
@@ -36,6 +36,33 @@ var Player = (function () {
       },
       ondrmevent: function () { },
     };
+  }
+
+  /**
+   * Adresse finale d'un flux qui redirige (fréquent chez les fournisseurs Xtream, qui renvoient
+   * vers un autre serveur) : AVPlay ne suit pas les redirections et répond alors
+   * « InvalidAccessError ». HEAD d'abord ; si le serveur le refuse, GET interrompu dès les en-têtes.
+   */
+  function resolveRedirect(url) {
+    if (typeof fetch === 'undefined') return Promise.resolve(url);
+    function attempt(method) {
+      var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 8000);
+      return fetch(url, { method: method, cache: 'no-store', redirect: 'follow', signal: ctrl ? ctrl.signal : undefined })
+        .then(function (res) {
+          clearTimeout(timer);
+          var final = res.url;
+          if (ctrl) { try { ctrl.abort(); } catch (e) { } } // on ne télécharge pas le flux
+          if (method === 'HEAD' && (res.status === 405 || res.status === 501 || res.status === 400)) throw new Error('HEAD refusé');
+          return final || url;
+        }, function (e) { clearTimeout(timer); throw e; });
+    }
+    return attempt('HEAD').catch(function () { return attempt('GET'); }).catch(function () { return url; });
+  }
+
+  /** Autre forme d'une chaîne Xtream : /live/…/id.ts → id.m3u8 (certaines chaînes, souvent 4K, n'existent qu'ainsi). */
+  function altLiveUrl(url) {
+    return /\/live\/[^?#]+\.ts(\?|#|$)/.test(url) ? url.replace(/\.ts(\?|#|$)/, '.m3u8$1') : null;
   }
 
   function stopInternal() {
@@ -54,15 +81,43 @@ var Player = (function () {
    * Lance un flux. opts : { live, startMs, userAgent }.
    * callbacks : state, buffering, error, ended, subtitle.
    */
-  function open(url, opts, callbacks) {
+  function open(url, opts, callbacks, stage, original) {
+    stage = stage || 0;
+    original = original || url;
     stopInternal();
     cb = callbacks || {};
-    current = { url: url, live: !!opts.live };
+    var me = current = { url: url, live: !!opts.live };
     emit('buffering', true);
+    /*
+     * En cas d'échec, avant d'afficher l'erreur : 1) adresse finale si le flux redirige ;
+     * 2) pour une chaîne Xtream en .ts, la même en .m3u8 (adresse finale elle aussi).
+     */
+    var failed = false;
+    function fail(name) {
+      if (failed || current !== me) return;
+      failed = true;
+      var alt = altLiveUrl(original);
+      var next = null;
+      if (stage === 0) {
+        next = resolveRedirect(url).then(function (final) {
+          if (final !== url) return [final, 1];
+          return alt ? resolveRedirect(alt).then(function (f) { return [f, 2]; }) : null;
+        });
+      } else if (stage === 1 && alt) {
+        next = resolveRedirect(alt).then(function (f) { return [f, 2]; });
+      }
+      if (!next) { emit('error', name); return; }
+      var saved = cb;
+      next.then(function (r) {
+        if (current !== me) return;
+        if (!r) { emit('error', name); return; }
+        open(r[0], opts, saved, r[1], original);
+      });
+    }
     if (av) {
       try {
         av.open(url);
-        av.setListener(avListener());
+        av.setListener(avListener(fail));
         var obj = document.getElementById('av-player');
         if (obj) obj.style.display = 'block';
         av.setDisplayRect(0, 0, 1920, 1080);
@@ -73,9 +128,9 @@ var Player = (function () {
           try { av.setBufferingParam('PLAYER_BUFFER_FOR_RESUME', 'PLAYER_BUFFER_SIZE_IN_SECOND', 5); } catch (e) { }
         }
         av.prepareAsync(function () {
-          if (current === null || current.url !== url) return;
+          if (current !== me) return;
           var start = function () {
-            try { av.play(); } catch (e) { emit('error', e.name || 'PLAY'); return; }
+            try { av.play(); } catch (e) { fail(e.name || 'PLAY'); return; }
             emit('buffering', false);
             emit('state', 'PLAYING');
           };
@@ -85,10 +140,10 @@ var Player = (function () {
             start();
           }
         }, function (e) {
-          emit('error', (e && e.name) || 'PREPARE');
+          fail((e && e.name) || 'PREPARE');
         });
       } catch (e) {
-        emit('error', e.name || String(e));
+        fail(e.name || String(e));
       }
     } else {
       video = video || document.getElementById('html5-video');
@@ -96,7 +151,7 @@ var Player = (function () {
       video.onplaying = function () { emit('buffering', false); emit('state', 'PLAYING'); };
       video.onpause = function () { emit('state', 'PAUSED'); };
       video.onended = function () { emit('ended'); };
-      video.onerror = function () { emit('error', 'MEDIA_ERR_' + (video.error ? video.error.code : '?')); };
+      video.onerror = function () { fail('MEDIA_ERR_' + (video.error ? video.error.code : '?')); };
       video.style.objectFit = aspect === 'fill' ? 'fill' : aspect === 'zoom' ? 'cover' : 'contain';
       video.src = url;
       if (opts.startMs > 0) video.currentTime = opts.startMs / 1000;
