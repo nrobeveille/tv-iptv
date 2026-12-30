@@ -193,11 +193,14 @@ App.setCatalog = function (cat, p) {
   App.favSet = null;
   App.invalidate();
   App.renderHome();
-  setTimeout(function () { if (App.catalog === cat) App.loadEpg(p, false); }, 1500);
   App.maybeResume();
   if (App.resumeAfterSwitch) App.resumeAfterSwitch();
-  App.reconcileSnaps();
-  cat.prefetch(App.isPlaying);
+  App.whenStarted(function () {
+    if (App.catalog !== cat) return;
+    setTimeout(function () { if (App.catalog === cat) App.loadEpg(p, false); }, 3000);
+    App.reconcileSnaps();
+    cat.prefetch(App.isPlaying);
+  });
 };
 
 /** Actualise la playlist. silent === true : en arrière-plan (cache de plus de 24 h). */
@@ -256,9 +259,27 @@ App.epgUrl = function (p) {
 
 App.epgGuide = function (pid, meta) {
   return new EPG.Guide(meta, function (b) { return DB.get('epg:' + pid + ':b' + b); }, function () {
-    clearTimeout(App.epgTimer);
-    App.epgTimer = setTimeout(App.refreshVisible, 120);
+    // Un seul rafraîchissement pour plusieurs paquets arrivés ensemble.
+    if (App.epgTimer) return;
+    App.epgTimer = setTimeout(function () { App.epgTimer = null; App.refreshVisible(); }, 300);
   });
+};
+
+/**
+ * Travaux lourds en arrière-plan (guide TV, mise en cache, favoris) : seulement une fois la
+ * vérification de mise à jour du démarrage terminée, pour qu'une correction puisse toujours
+ * s'installer avant.
+ */
+App.whenStarted = function (fn) {
+  if (App.startupSettled) { fn(); return; }
+  (App.startupQueue = App.startupQueue || []).push(fn);
+};
+App.settleStartup = function () {
+  if (App.startupSettled) return;
+  App.startupSettled = true;
+  var q = App.startupQueue || [];
+  App.startupQueue = [];
+  q.forEach(function (fn) { try { fn(); } catch (e) { console.error(e); } });
 };
 
 App.loadEpg = function (p, force) {
@@ -1500,7 +1521,8 @@ App.start = function () {
   // Démarrage réussi : le lanceur garde cette version.
   setTimeout(function () { if (window.TVIPTV_LOADER) TVIPTV_LOADER.markOk(); }, 3000);
   // Configuration à distance et mise à jour de l'appli, proposées au démarrage.
-  setTimeout(function () { if (App.startupChecks) App.startupChecks(); }, 300);
+  setTimeout(function () { if (App.startupChecks) App.startupChecks(); else App.settleStartup(); }, 300);
+  setTimeout(App.settleStartup, 20000); // au cas où la vérification ne répondrait jamais
 };
 
 // Sans le lanceur (anciens paquets, tests), l'appli démarre d'elle-même.

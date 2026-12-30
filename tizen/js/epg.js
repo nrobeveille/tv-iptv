@@ -230,19 +230,33 @@ var EPG = (function () {
     var id = this.idOf(ch);
     if (!id) return [];
     var b = bucketOf(id), data = this.buckets.get(b);
-    if (data) { this.buckets.delete(b); this.buckets.set(b, data); return data[id] || []; }
+    if (data) { data.used = Date.now(); return data.progs[id] || []; }
     if (!this.pending[b] && this.loadBucket) {
       var self = this;
       this.pending[b] = true;
       this.loadBucket(b).then(function (d) {
         delete self.pending[b];
-        self.buckets.set(b, d || {});
-        // 12 paquets en mémoire au plus.
-        while (self.buckets.size > 12) self.buckets.delete(self.buckets.keys().next().value);
+        self.buckets.set(b, { progs: d || {}, used: Date.now() });
+        self.trim();
         if (self.onLoad) self.onLoad();
       }).catch(function () { delete self.pending[b]; });
     }
     return [];
+  };
+  /**
+   * Libère les paquets les moins utilisés au-delà de 16, mais jamais ceux utilisés dans les
+   * 5 dernières secondes : sinon, avec beaucoup de chaînes à l'écran, l'appli libérerait un
+   * paquet affiché pour en lire un autre, puis le relirait, sans fin (la TV se figeait).
+   */
+  Guide.prototype.trim = function () {
+    if (this.buckets.size <= 16) return;
+    var now = Date.now(), list = [];
+    this.buckets.forEach(function (v, k) { list.push([k, v.used]); });
+    list.sort(function (a, b) { return a[1] - b[1]; });
+    for (var i = 0; i < list.length && this.buckets.size > 16; i++) {
+      if (now - list[i][1] < 5000) break;
+      this.buckets.delete(list[i][0]);
+    }
   };
   Guide.prototype.loading = function (ch) {
     var id = this.idOf(ch);

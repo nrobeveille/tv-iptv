@@ -333,6 +333,10 @@ function watchModalClosed(resolve) {
 App.startupChecks = function () {
   // D'abord la mise à jour de l'appli (installée d'office, l'appli redémarre), puis la configuration.
   App.checkUpdate(true, true)
-    .then(function (updating) { if (!updating) return App.checkRemoteConfig(true, false); })
-    .catch(function () { });
+    .then(function (updating) {
+      if (updating) return;
+      App.settleStartup();
+      return App.checkRemoteConfig(true, false);
+    })
+    .catch(function () { App.settleStartup(); });
 };
